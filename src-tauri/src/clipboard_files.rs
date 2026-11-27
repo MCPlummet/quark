@@ -11,12 +11,12 @@
 //! here — the command takes no arguments, and the only paths it opens are the
 //! ones the OS clipboard lists — so it cannot be steered at an arbitrary file
 //! by anything the webview sends. The one way a page could influence it is by
-//! writing a URI list to the clipboard itself (a `copy` event's `setData`), and
-//! that is refused twice over: a list Quark's own process is serving is ignored
-//! (`commands::read_clipboard_files` asks GDK who owns the selection), and so is
-//! any selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to
-//! everything a page writes — which also covers a clipboard manager re-serving
-//! a page's list after Quark lets go of it.
+//! writing a URI list to the clipboard itself (a `copy` event's `setData`).
+//! Any selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to
+//! everything a page writes, is refused on either clipboard. That also covers a
+//! clipboard manager re-serving a page's list after Quark lets go of it. An X11
+//! read is refused as well while one of Quark's own windows owns X `CLIPBOARD`
+//! (see [`read_clipboard_files`] for why that check is X11-only).
 //!
 //! The list is parsed here rather than through a clipboard crate's file-list
 //! getter: entries are `\r\n`-terminated (RFC 2483, and what Qt and GTK both
@@ -175,9 +175,21 @@ pub fn read_listed_files(entries: Vec<Result<PathBuf, String>>, max_total: u64) 
 }
 
 /// Read the files a file manager put on the OS clipboard. Empty when the
-/// clipboard holds no file list — which is every ordinary text paste.
-pub fn read_clipboard_files() -> Result<ClipboardFiles, String> {
-    match read_os_clipboard()? {
+/// clipboard holds no file list (every ordinary text paste), or when the list
+/// is one Quark wrote itself.
+///
+/// `quark_owns_x11` says whether one of Quark's own X11 windows owns X
+/// `CLIPBOARD`. It is consulted only when the list is read over X11, because
+/// it speaks for that clipboard alone. Under Xwayland the two clipboards can
+/// disagree: the compositor takes X `CLIPBOARD` back from an X11 client only
+/// when an X11 window gains focus. So a copy that another app makes while
+/// Quark keeps focus leaves Quark named as the X owner of a selection it no
+/// longer holds. A KDE Connect share and a clipboard manager are two such
+/// copies. Refusing the Wayland read on that stale answer refused every such
+/// copy. The Wayland read is guarded by [`WEBKIT_PAGE_DATA`] alone, which
+/// every page write carries there too.
+pub fn read_clipboard_files(quark_owns_x11: bool) -> Result<ClipboardFiles, String> {
+    match read_os_clipboard(quark_owns_x11)? {
         Some(list) => Ok(read_listed_files(parse_copied_list(&list), MAX_TOTAL_BYTES)),
         None => Ok(ClipboardFiles::default()),
     }
@@ -186,12 +198,12 @@ pub fn read_clipboard_files() -> Result<ClipboardFiles, String> {
 /// Only Linux is handled: that is where WebKitGTK shows a copied file to the
 /// page as text alone. Elsewhere, and on mobile, a paste gets no file list.
 #[cfg(not(target_os = "linux"))]
-fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
+fn read_os_clipboard(_quark_owns_x11: bool) -> Result<Option<CopiedList>, String> {
     Ok(None)
 }
 
 #[cfg(target_os = "linux")]
-fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
+fn read_os_clipboard(quark_owns_x11: bool) -> Result<Option<CopiedList>, String> {
     // A Wayland session is read over the data-control protocol, which lets a
     // client read the selection without holding keyboard focus the way the
     // core protocol demands. Compositors without it (Mutter, for one) fall back
@@ -206,6 +218,10 @@ fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
         }
     }
     if std::env::var_os("DISPLAY").is_some() {
+        if quark_owns_x11 {
+            tracing::debug!("Quark owns the X11 clipboard; not reading it as copied files");
+            return Ok(None);
+        }
         return linux::read_x11();
     }
     Ok(None)
@@ -426,3 +442,4 @@ mod tests {
         assert!(got.errors[0].contains("big") && got.errors[0].contains("limited"), "{:?}", got.errors);
     }
 }
+
