@@ -27,7 +27,9 @@
   # insecure (later 10.x tightened tarball integrity checks); the patched 10.x
   # line is pnpm_10_latest. callPackage only passes a defaulted argument when
   # the attribute exists, so older nixpkgs without it fall back to pnpm_10.
-  # The deps hash below reproduces under both (#164).
+  # The deps hash below reproduces under both (#164). To pin a different
+  # pnpm via .override, override pnpm_10_latest: where it exists, an override
+  # of pnpm_10 alone no longer reaches this package.
   pnpm_10_latest ? pnpm_10,
   pnpmConfigHook,
   pkg-config,
