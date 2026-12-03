@@ -118,7 +118,7 @@
 
           # X11 / clipboard / notifications
           xdotool
-          xorg.libxcb
+          libxcb
           libnotify
           dbus
           fuse
@@ -162,7 +162,10 @@
         nativeBuildInputs = with pkgs; [
           rustToolchain
           nodejs_22
-          nodePackages.pnpm
+          # nixpkgs 26.11 dropped nodePackages. pnpm_10 is the same 10.x; take
+          # pnpm_10_latest where it exists, as nix/package.nix does, since
+          # nixos-26.05 marks its pnpm_10 insecure.
+          (pkgs.pnpm_10_latest or pnpm_10)
           cargo-tauri
           pkg-config
 
