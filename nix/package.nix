@@ -23,6 +23,12 @@
   fetchPnpmDeps,
   nodejs_22,
   pnpm_10,
+  # nixpkgs 26.05 holds pnpm_10 at 10.34.0 as a compatibility pin marked
+  # insecure (later 10.x tightened tarball integrity checks); the patched 10.x
+  # line is pnpm_10_latest. callPackage only passes a defaulted argument when
+  # the attribute exists, so older nixpkgs without it fall back to pnpm_10.
+  # The deps hash below reproduces under both (#164).
+  pnpm_10_latest ? pnpm_10,
   pnpmConfigHook,
   pkg-config,
   wrapGAppsHook3,
@@ -92,7 +98,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
         ../pnpm-lock.yaml
       ];
     };
-    pnpm = pnpm_10;
+    pnpm = pnpm_10_latest;
     fetcherVersion = 3;
     # Must be regenerated whenever pnpm-lock.yaml changes, or the flake breaks
     # for everyone installing it. .github/workflows/nix.yml gates exactly that
@@ -105,7 +111,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   nativeBuildInputs = [
     cargo-tauri.hook
     nodejs_22
-    pnpm_10
+    pnpm_10_latest
     pnpmConfigHook
     pkg-config
     jq
