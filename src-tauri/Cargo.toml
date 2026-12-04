@@ -117,6 +117,12 @@ x11-clipboard = "0.9"
 [target.'cfg(target_os = "windows")'.dependencies]
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 
+# Direct Keychain writes with an explicit accessibility class (`ios_keychain.rs`):
+# the `keyring` crate can't set one. Both are already in the tree via keyring.
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+
 [target.'cfg(target_os = "android")'.dependencies]
 matrix-sdk = { version = "0.9", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-tls"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -583,6 +583,27 @@ failure mode of an unreadable flags file has to be showing less rather than
 more. Logout deletes the credentials — a token in a shared container outlives
 the session otherwise — and keeps the flags, which are a preference.
 
+The app's own Keychain items (session + store key) need the same treatment for
+the same reason. `remote-notification` lets iOS launch the *app* in the
+background, and a relaunch after a memory kill does too — on a locked phone,
+the webview runs the normal startup restore. The `keyring` crate writes with
+the Keychain default, `kSecAttrAccessibleWhenUnlocked`, so that restore got
+`errSecInteractionNotAllowed`, came back `Unavailable`, and the user unlocked
+their phone to a login screen only a relaunch would clear. Two layers fix it:
+
+- `ios_keychain.rs` writes both items with `kSecAttrAccessibleAfterFirstUnlock`
+  (not `…ThisDeviceOnly`, which would drop the login on a backup restore), and
+  every successful read migrates an item an older build wrote, with one atomic
+  `SecItemUpdate` of its accessibility. Reads and deletes still use `keyring`.
+- Before the first unlock after a reboot nothing is readable whatever the
+  class, so `Unavailable` arms a retry (`src/app/restore_retry.ts`) instead of
+  telling the user to restart. `main.mm` calls `quark_protected_data_available`
+  on `UIApplicationProtectedDataDidBecomeAvailable` and on becoming active,
+  which emits `quark://protected-data/available`; `visibilitychange` to visible
+  is the portable fallback on every platform. The retry disarms on any answer
+  but "still locked", or once the user signs in by hand. `Unavailable` never
+  wipes local state, so retrying is always safe.
+
 What the extension cannot do is decline to show a notification. The only
 mechanism that can suppress a pushed notification is a server-side push rule
 that stops the homeserver sending it — which is what room mutes already use, and

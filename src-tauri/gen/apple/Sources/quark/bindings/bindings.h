@@ -23,6 +23,11 @@ namespace ffi {
         /// call that sets a file's data-protection class within it.
         void quark_register_app_group(const char *path, bool (*protect)(const char *));
 
+        /// Keychain items may have just become readable: the device was
+        /// unlocked, or the app became active. Lets the webview retry a session
+        /// restore that found the Keychain locked.
+        void quark_protected_data_available();
+
         /// The user tapped a pushed notification for this room.
         void quark_notification_tapped(const char *room_id);
 

@@ -460,6 +460,21 @@ int main(int argc, char * argv[]) {
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
                         quark_install_response_hook();
+                        ffi::quark_protected_data_available();
+                    }];
+
+        // iOS can launch Quark in the background while the phone is locked (a
+        // push, a relaunch after a memory kill). The webview's session restore
+        // then finds the Keychain unreadable and shows login. Telling it when
+        // protected data comes back lets it retry instead of waiting for the
+        // user to quit and relaunch. Unlock covers the case where the app stays
+        // in the background; DidBecomeActive above covers the user opening it.
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationProtectedDataDidBecomeAvailableNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        ffi::quark_protected_data_available();
                     }];
 
         ffi::start_app();

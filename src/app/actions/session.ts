@@ -15,8 +15,10 @@ import {
   requestUserColors,
   verificationPromptTarget,
   logVerificationPromptChoice,
+  getPlatform,
 } from "../../ipc/index.js";
 import type { RestoreOutcome } from "../../ipc/index.js";
+import type { RestoreAttempt } from "../restore_retry.js";
 import { startVerification, verificationInProgress } from "./verification.js";
 
 import { showMainLayout } from "../../ui/App.js";
@@ -131,11 +133,32 @@ export async function login(homeserver: string, username: string, password: stri
   }
 }
 
+/** The message shown when secure storage can't be read at startup. Mobile
+ *  retries on its own once the device is unlocked (see `restore_retry.ts`);
+ *  desktop needs the user to unlock their keyring first. */
+async function lockedStorageMessage(): Promise<string> {
+  let platform = "";
+  try { platform = await getPlatform(); } catch { /* fall through to desktop wording */ }
+  if (platform === "ios" || platform === "android") {
+    return "Your device was locked when Quark started, so it couldn't read your " +
+      "saved login yet. Quark will resume your session as soon as it can.";
+  }
+  return "Secure storage is locked. Unlock your system keyring (GNOME Keyring / " +
+    "KWallet on Linux, Keychain on macOS) and Quark will resume your session — " +
+    "or restart Quark if it doesn't.";
+}
+
 /**
- * Attempt to restore a previously saved session. Returns true on success.
- * Call this on startup before showing the login form.
+ * Attempt to restore a previously saved session. Call this on startup before
+ * showing the login form, and again from `armRestoreRetry` while it answers
+ * `"locked"`.
+ *
+ * - `"restored"` — the main layout is showing and sync can start;
+ * - `"login"` — nothing usable to restore; the login form stays up;
+ * - `"locked"` — secure storage couldn't be read. Nothing was touched, so a
+ *   later attempt may still succeed.
  */
-export async function attemptSessionRestore(components: import("../../ui/App.js").AppComponents): Promise<boolean> {
+export async function attemptSessionRestore(components: import("../../ui/App.js").AppComponents): Promise<RestoreAttempt> {
   // Scrub any plaintext session left by a pre-keyring build before doing
   // anything else — those users are sent through a fresh (encrypted) login.
   clearLegacySession();
@@ -149,7 +172,7 @@ export async function attemptSessionRestore(components: import("../../ui/App.js"
     // Unexpected internal failure (e.g. the backend task panicked). Be
     // conservative — never wipe on an error we can't classify — and show login.
     console.warn("Session restore failed, showing login:", err);
-    return false;
+    return "login";
   }
 
   switch (outcome) {
@@ -157,23 +180,18 @@ export async function attemptSessionRestore(components: import("../../ui/App.js"
       break; // continue to the success path below
     case "NoSession":
       // Fresh install or pre-keyring upgrade — nothing to restore.
-      return false;
+      return "login";
     case "Unavailable":
       // The keyring is locked/unreachable. Crucially, do NOT clear anything: a
       // transient lock must not destroy the encrypted local store. Show login
-      // with guidance so unlocking + relaunching resumes the existing session.
-      getComponents().loginScreen.setStatus(
-        "Secure storage is locked. Unlock your system keyring (GNOME Keyring / " +
-          "KWallet on Linux, Keychain on macOS), then restart Quark to resume " +
-          "your session.",
-        "error",
-      );
-      return false;
+      // with guidance; the caller arms a retry for when storage unlocks.
+      getComponents().loginScreen.setStatus(await lockedStorageMessage(), "error");
+      return "locked";
     case "Invalid":
       // A stored session existed but is unusable (missing key, bad token). Drop
       // it so the next launch starts from a clean login instead of looping.
       try { await ipcClearStoredSession(); } catch { /* best effort */ }
-      return false;
+      return "login";
   }
 
   AppState.set("loggedIn", true);
@@ -187,7 +205,7 @@ export async function attemptSessionRestore(components: import("../../ui/App.js"
   // keep retrying in the background so the list isn't blank until a relaunch.
   // Same race the login path guards against. (#33/#43)
   void _pollUntilRoomsLoaded();
-  return true;
+  return "restored";
 }
 
 /**

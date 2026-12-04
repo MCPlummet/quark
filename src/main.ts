@@ -10,6 +10,7 @@ import { setupBackButton } from "./app/back.js";
 import { initNotifications } from "./app/notifications.js";
 import { initNotificationRouting } from "./app/notification_routing.js";
 import { startSync } from "./app/sync.js";
+import { armRestoreRetry, type RestoreAttempt } from "./app/restore_retry.js";
 import { showError } from "./ui/NotificationToast.js";
 import { setForceMock } from "./ipc/invoke.js";
 import { maybeCheckForUpdates, rememberDismissed } from "./app/update_check.js";
@@ -102,19 +103,31 @@ if (DEBUG_MODE) {
 // Try to restore a saved session before showing the login form. Only runs in
 // Tauri (the real IPC is needed); skipped in DEBUG_MODE which uses mock data.
 
+/** Restore, and on success start everything a live session needs. Also the
+ *  retry callback when the first attempt found secure storage locked. */
+async function restoreAndStart(): Promise<RestoreAttempt> {
+  const result = await attemptSessionRestore(components);
+  if (result === "restored") {
+    setupKeyboard(components);
+    void startSync(components);
+    void initNotifications().then(() => initNotificationRouting());
+    // Nudge unverified sessions to verify. Delayed so the first key-query has
+    // a chance to populate the other-device list and cross-signing status.
+    setTimeout(() => void maybePromptSessionVerification(), 2500);
+    // Background update check — deferred so it doesn't compete with first sync.
+    setTimeout(() => void maybeCheckForUpdates(components), 4000);
+  }
+  return result;
+}
+
 if (!DEBUG_MODE) {
-  void attemptSessionRestore(components).then((restored) => {
+  void restoreAndStart().then((result) => {
     // Dismiss the overlay regardless — either the main layout or login is now ready.
     dismissStartupOverlay();
-    if (restored) {
-      setupKeyboard(components);
-      void startSync(components);
-      void initNotifications().then(() => initNotificationRouting());
-      // Nudge unverified sessions to verify. Delayed so the first key-query has
-      // a chance to populate the other-device list and cross-signing status.
-      setTimeout(() => void maybePromptSessionVerification(), 2500);
-      // Background update check — deferred so it doesn't compete with first sync.
-      setTimeout(() => void maybeCheckForUpdates(components), 4000);
+    // Storage was locked (on iOS: launched in the background on a locked
+    // phone). Nothing was wiped; try again once it may be readable.
+    if (result === "locked") {
+      armRestoreRetry(restoreAndStart, { isLoggedIn: () => AppState.get("loggedIn") });
     }
   });
 }

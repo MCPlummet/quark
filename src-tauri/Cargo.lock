@@ -4572,6 +4572,8 @@ version = "0.24.0"
 dependencies = [
  "ammonia",
  "chrono",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "directories",
  "futures-util",
  "gtk",

@@ -100,6 +100,33 @@ mod imp {
         Entry::new(SERVICE, account).map_err(|e| format!("keyring init failed: {e}"))
     }
 
+    /// Write a secret. On iOS this bypasses `keyring`, whose writes leave the
+    /// Keychain item at the default `WhenUnlocked` class — unreadable when iOS
+    /// launches Quark in the background on a locked phone. See `ios_keychain`.
+    #[cfg(target_os = "ios")]
+    fn write(account: &str, value: &str) -> Result<(), String> {
+        crate::ios_keychain::set_password(SERVICE, account, value).map_err(map_err)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn write(account: &str, value: &str) -> Result<(), String> {
+        entry(account)?.set_password(value).map_err(map_err)
+    }
+
+    /// After a successful read, migrate an item an older build wrote with the
+    /// `WhenUnlocked` class to after-first-unlock. Best-effort and idempotent:
+    /// a failure leaves the item exactly as readable as it was.
+    #[cfg(target_os = "ios")]
+    fn after_read(account: &str) {
+        if let Err(e) = crate::ios_keychain::relax_accessibility(SERVICE, account) {
+            tracing::warn!("Could not migrate Keychain item {account} to after-first-unlock: {e}");
+        }
+    }
+
+    /// Only iOS Keychain items carry an accessibility class to migrate.
+    #[cfg(not(target_os = "ios"))]
+    fn after_read(_account: &str) {}
+
     /// Map a keyring error to a user-facing string, translating the
     /// "backend isn't reachable" variants into the actionable guidance message.
     fn map_err(e: KeyringError) -> String {
@@ -132,12 +159,15 @@ mod imp {
     }
 
     pub fn get_or_create_store_key(data_dir: &Path) -> Result<String, String> {
-        let e = entry(&store_key_account(data_dir))?;
-        match e.get_password() {
-            Ok(k) => Ok(k),
+        let account = store_key_account(data_dir);
+        match entry(&account)?.get_password() {
+            Ok(k) => {
+                after_read(&account);
+                Ok(k)
+            }
             Err(KeyringError::NoEntry) => {
                 let key = generate_key();
-                e.set_password(&key).map_err(map_err)?;
+                write(&account, &key)?;
                 Ok(key)
             }
             Err(err) => Err(map_err(err)),
@@ -145,8 +175,12 @@ mod imp {
     }
 
     pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, String> {
-        match entry(&store_key_account(data_dir))?.get_password() {
-            Ok(k) => Ok(Some(k)),
+        let account = store_key_account(data_dir);
+        match entry(&account)?.get_password() {
+            Ok(k) => {
+                after_read(&account);
+                Ok(Some(k))
+            }
             Err(KeyringError::NoEntry) => Ok(None),
             Err(err) => Err(map_err(err)),
         }
@@ -158,14 +192,18 @@ mod imp {
 
     pub fn save_session(data_dir: &Path, session: &SessionInfo) -> Result<(), String> {
         let json = serde_json::to_string(session).map_err(|e| e.to_string())?;
-        entry(&session_account(data_dir))?.set_password(&json).map_err(map_err)
+        write(&session_account(data_dir), &json)
     }
 
     pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, String> {
-        match entry(&session_account(data_dir))?.get_password() {
-            Ok(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|e| format!("corrupt stored session: {e}")),
+        let account = session_account(data_dir);
+        match entry(&account)?.get_password() {
+            Ok(json) => {
+                after_read(&account);
+                serde_json::from_str(&json)
+                    .map(Some)
+                    .map_err(|e| format!("corrupt stored session: {e}"))
+            }
             Err(KeyringError::NoEntry) => Ok(None),
             Err(err) => Err(map_err(err)),
         }
