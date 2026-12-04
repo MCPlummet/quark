@@ -4,6 +4,8 @@ pub mod commands;
 pub mod config;
 pub mod events;
 pub mod gif;
+#[cfg(not(target_os = "android"))]
+pub mod ios_keychain;
 pub mod local_files;
 pub mod matrix;
 pub mod media_cache;
