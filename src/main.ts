@@ -10,8 +10,10 @@ import { setupBackButton } from "./app/back.js";
 import { initNotifications } from "./app/notifications.js";
 import { initNotificationRouting } from "./app/notification_routing.js";
 import { startSync } from "./app/sync.js";
+import { startSessionRestore, type RestoreAttempt, type SessionRestore } from "./app/restore_retry.js";
 import { showError } from "./ui/NotificationToast.js";
 import { setForceMock } from "./ipc/invoke.js";
+import { getPlatform } from "./ipc/index.js";
 import { maybeCheckForUpdates, rememberDismissed } from "./app/update_check.js";
 import { updateInstall } from "./ipc/updater.js";
 import { showMainLayout } from "./ui/App.js";
@@ -102,42 +104,69 @@ if (DEBUG_MODE) {
 // Try to restore a saved session before showing the login form. Only runs in
 // Tauri (the real IPC is needed); skipped in DEBUG_MODE which uses mock data.
 
+/** Start everything a live session needs once it is up, however it got there. */
+function startSession(): void {
+  setupKeyboard(components);
+  void startSync(components);
+  // Ask for the OS notification permission once the user is in, so the system
+  // dialog is tied to an obvious "you're about to start chatting" moment rather
+  // than a cold start. Routing (action types, tap listener, cold-start replay)
+  // follows once channels exist.
+  void initNotifications().then(() => initNotificationRouting());
+  // Nudge unverified sessions to verify. Delayed so the first key-query has
+  // a chance to populate the other-device list and cross-signing status.
+  setTimeout(() => void maybePromptSessionVerification(), 2500);
+  // Background update check — deferred so it doesn't compete with first sync.
+  setTimeout(() => void maybeCheckForUpdates(components), 4000);
+}
+
+/** Restore, and on success start the session. Also the retry callback while
+ *  secure storage is locked. */
+async function restoreAndStart(isRetry: boolean): Promise<RestoreAttempt> {
+  const result = await attemptSessionRestore(components, isRetry);
+  if (result === "restored") startSession();
+  return result;
+}
+
+/** The startup restore and its retry; null in DEBUG_MODE. */
+let sessionRestore: SessionRestore | null = null;
+
 if (!DEBUG_MODE) {
-  void attemptSessionRestore(components).then((restored) => {
-    // Dismiss the overlay regardless — either the main layout or login is now ready.
-    dismissStartupOverlay();
-    if (restored) {
-      setupKeyboard(components);
-      void startSync(components);
-      void initNotifications().then(() => initNotificationRouting());
-      // Nudge unverified sessions to verify. Delayed so the first key-query has
-      // a chance to populate the other-device list and cross-signing status.
-      setTimeout(() => void maybePromptSessionVerification(), 2500);
-      // Background update check — deferred so it doesn't compete with first sync.
-      setTimeout(() => void maybeCheckForUpdates(components), 4000);
-    }
+  sessionRestore = startSessionRestore(restoreAndStart, {
+    isLoggedIn: () => AppState.get("loggedIn"),
+    // Only iOS locks storage on its own (a background launch on a locked
+    // phone) and says when it unlocks; see restore_retry.ts.
+    retryWhenLocked: async () => (await getPlatform().catch(() => "")) === "ios",
   });
+  // Dismiss the overlay however the first attempt ends — the main layout or
+  // the login form is ready, and a startup error must not leave it covering
+  // the app. The error itself is logged by startSessionRestore.
+  void sessionRestore.first
+    .finally(dismissStartupOverlay)
+    .catch(() => { /* logged */ });
 }
 
 // ── Login screen wiring ───────────────────────────────────────────────────────
 
-components.loginScreen.onLogin(async (homeserver, username, password) => {
+async function manualLogin(homeserver: string, username: string, password: string): Promise<void> {
+  // A restore retry that was still running when the form was submitted may
+  // have brought the session back already.
+  if (AppState.get("loggedIn")) return;
   await login(homeserver, username, password);
+  if (AppState.get("loggedIn")) startSession();
+}
 
-  // On successful login, set up keyboard handler and start sync
-  if (AppState.get("loggedIn")) {
-    setupKeyboard(components);
-    void startSync(components);
-    // Prompt for the OS notification permission once the user is in. Doing
-    // this after login (not on cold start) keeps the system dialog tied to
-    // an obvious "you're about to start chatting" context. Routing (action
-    // types, tap listener, cold-start replay) follows once channels exist.
-    void initNotifications().then(() => initNotificationRouting());
-    // Nudge the user to verify this new session against another device. Delayed
-    // so the homeserver's device list / cross-signing status can settle first.
-    setTimeout(() => void maybePromptSessionVerification(), 2500);
-    // Background update check — deferred so it doesn't compete with first sync.
-    setTimeout(() => void maybeCheckForUpdates(components), 4000);
+components.loginScreen.onLogin(async (homeserver, username, password) => {
+  // Disable the form at once, not when `login` starts: a restore retry may
+  // have to finish first.
+  components.loginScreen.setLoading(true);
+  try {
+    const signIn = (): Promise<void> => manualLogin(homeserver, username, password);
+    // Login wipes local state before it saves the new session, so it must not
+    // overlap a restore attempt.
+    await (sessionRestore ? sessionRestore.hold(signIn) : signIn());
+  } finally {
+    components.loginScreen.setLoading(false);
   }
 });
 

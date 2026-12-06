@@ -20,6 +20,7 @@ use crate::{
     notifications::NotificationConfig,
     CacheState, MediaServerState,
 };
+use crate::secrets::ReadError;
 use matrix_sdk::Client;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -248,8 +249,9 @@ pub enum RestoreOutcome {
     /// Secure storage is locked/unreachable — show login with the unlock
     /// guidance, but leave all local state untouched so a retry can recover.
     Unavailable,
-    /// A stored session existed but can't be used (missing key, bad token,
-    /// undecryptable store) — the frontend should `clear_session` and show login.
+    /// A stored session existed but can't be used (missing key, corrupt stored
+    /// value, bad token, undecryptable store) — the frontend should
+    /// `clear_session` and show login.
     Invalid,
 }
 
@@ -282,9 +284,11 @@ pub async fn restore_session(
         }
     }
 
-    // Load the saved session. A keyring read error here is treated as transient
-    // (Unavailable, non-destructive) rather than wiping — a later fresh login
-    // cleans up on its own if the stored value really is bad.
+    // Load the saved session. A storage failure is treated as transient
+    // (Unavailable, non-destructive) rather than wiping. A value that was read
+    // but can't be parsed is not: no retry will read it differently, and the
+    // frontend keeps retrying `Unavailable` on iOS and tells the user the
+    // session will come back.
     let session = {
         let dp = data_path.clone();
         match tokio::task::spawn_blocking(move || crate::secrets::load_session(&dp))
@@ -292,7 +296,11 @@ pub async fn restore_session(
             .map_err(|e| format!("secrets task failed: {e}"))?
         {
             Ok(s) => s,
-            Err(_) => return Ok(RestoreOutcome::Unavailable),
+            Err(ReadError::Storage(_)) => return Ok(RestoreOutcome::Unavailable),
+            Err(ReadError::Corrupt(e)) => {
+                tracing::warn!("Discarding the stored session: {e}");
+                return Ok(RestoreOutcome::Invalid);
+            }
         }
     };
 
@@ -314,7 +322,12 @@ pub async fn restore_session(
         {
             Ok(Some(k)) => k,
             // Keyring read failed → transient, don't wipe.
-            Err(_) => return Ok(RestoreOutcome::Unavailable),
+            Err(ReadError::Storage(_)) => return Ok(RestoreOutcome::Unavailable),
+            // A key that isn't even UTF-8 can't decrypt the store.
+            Err(ReadError::Corrupt(e)) => {
+                tracing::warn!("Discarding the stored session: store key {e}");
+                return Ok(RestoreOutcome::Invalid);
+            }
             // Session present but its key is gone → the on-disk store can't be
             // decrypted, so it's dead weight. Safe to discard.
             Ok(None) => return Ok(RestoreOutcome::Invalid),
