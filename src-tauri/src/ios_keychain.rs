@@ -21,6 +21,9 @@
 //! Before the first unlock after a reboot nothing can read the item, whichever
 //! class it carries. That case is covered by the frontend retrying the restore
 //! once protected data becomes available (see `quark_protected_data_available`).
+//!
+//! Reads that fail on a locked device land in `secrets::ReadError::Storage`,
+//! which `restore_session` reports as `Unavailable`: retryable, never a wipe.
 
 use std::fmt;
 
@@ -51,7 +54,9 @@ impl std::error::Error for KeychainStatus {}
 /// `secrets.rs` already handles. "Locked" lands on `NoStorageAccess`, which
 /// `restore_session` reports as `Unavailable` — retryable, never a wipe.
 ///
-/// Compiled everywhere so the mapping is tested in CI, which never builds iOS.
+/// Compiled on every platform but Android (`lib.rs` leaves the module out
+/// there, where `keyring` isn't a dependency) so the mapping is tested in CI,
+/// which never builds iOS.
 pub fn status_to_keyring_error(status: i32) -> keyring::Error {
     match status {
         ERR_SEC_ITEM_NOT_FOUND => keyring::Error::NoEntry,
@@ -71,8 +76,8 @@ pub const EVENT_PROTECTED_DATA_AVAILABLE: &str = "quark://protected-data/availab
 /// `UIApplicationDidBecomeActiveNotification`.
 ///
 /// `#[no_mangle] extern "C"` for the reason `apns::quark_notification_tapped`
-/// gives; compiled on every platform so CI type-checks it, though only iOS
-/// calls it.
+/// gives; compiled everywhere but Android, like the rest of this module, so CI
+/// type-checks it, though only iOS calls it.
 #[no_mangle]
 pub extern "C" fn quark_protected_data_available() {
     let Some(app) = crate::push_wake::app_handle() else {

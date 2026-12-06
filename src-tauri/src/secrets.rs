@@ -14,7 +14,9 @@
 //!    the keyring and never crosses into the frontend.
 //!
 //! On desktop (Linux/macOS/Windows) and iOS these are stored in the OS keyring
-//! via the `keyring` crate. Android has no Secret Service and the `keyring` crate
+//! via the `keyring` crate — except iOS writes, which go to the Keychain
+//! directly (`ios_keychain`) because `keyring` can't make an item readable
+//! after first unlock. Android has no Secret Service and the `keyring` crate
 //! doesn't support it, so there we fall back to files in the app-private data
 //! dir, which the OS sandbox already isolates per-app.
 //!
@@ -22,7 +24,49 @@
 //! (the keyring is global); the Android fallback uses it as the file location.
 
 use crate::matrix::client::SessionInfo;
+use std::fmt;
 use std::path::Path;
+
+/// Why a stored secret couldn't be read, split by what the caller may do with
+/// the stored state afterwards.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The store couldn't produce the value: locked, unreachable, or failing.
+    /// This says nothing about the secret itself, so it must never be taken to
+    /// mean the secret is gone, and a later read may succeed.
+    Storage(String),
+    /// The store produced a value and it is unusable: not UTF-8, or not the
+    /// JSON a session is saved as. No later read will see anything else.
+    Corrupt(String),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Storage(msg) | ReadError::Corrupt(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Lets `?` hand a `ReadError` to the many callers that only report errors.
+impl From<ReadError> for String {
+    fn from(e: ReadError) -> String {
+        e.to_string()
+    }
+}
+
+/// Parse a stored session. The error deliberately leaves out serde's message,
+/// which can quote the offending value — here, possibly the access token.
+fn parse_session(json: &str) -> Result<SessionInfo, ReadError> {
+    serde_json::from_str(json).map_err(|e| {
+        ReadError::Corrupt(format!(
+            "corrupt stored session ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })
+}
 
 /// The user-facing message shown when secure storage can't be reached. It has to
 /// be actionable because it surfaces on the login screen — Quark refuses to start
@@ -49,7 +93,7 @@ fn generate_key() -> String {
 
 #[cfg(not(target_os = "android"))]
 mod imp {
-    use super::{generate_key, unavailable_message, SessionInfo};
+    use super::{generate_key, parse_session, unavailable_message, ReadError, SessionInfo};
     use keyring::{Entry, Error as KeyringError};
     use std::path::Path;
 
@@ -146,6 +190,15 @@ mod imp {
         }
     }
 
+    /// Classify a failed read. Only a value that isn't UTF-8 says anything about
+    /// the secret; every other error is the backend's and stays retryable.
+    fn read_err(e: KeyringError) -> ReadError {
+        match e {
+            e @ KeyringError::BadEncoding(_) => ReadError::Corrupt(e.to_string()),
+            other => ReadError::Storage(map_err(other)),
+        }
+    }
+
     /// True if the keyring backend is reachable. A missing entry counts as
     /// available; only hard backend failures count as unavailable.
     pub fn is_available(_data_dir: &Path) -> bool {
@@ -174,15 +227,15 @@ mod imp {
         }
     }
 
-    pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, String> {
+    pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, ReadError> {
         let account = store_key_account(data_dir);
-        match entry(&account)?.get_password() {
+        match entry(&account).map_err(ReadError::Storage)?.get_password() {
             Ok(k) => {
                 after_read(&account);
                 Ok(Some(k))
             }
             Err(KeyringError::NoEntry) => Ok(None),
-            Err(err) => Err(map_err(err)),
+            Err(err) => Err(read_err(err)),
         }
     }
 
@@ -195,17 +248,15 @@ mod imp {
         write(&session_account(data_dir), &json)
     }
 
-    pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, String> {
+    pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, ReadError> {
         let account = session_account(data_dir);
-        match entry(&account)?.get_password() {
+        match entry(&account).map_err(ReadError::Storage)?.get_password() {
             Ok(json) => {
                 after_read(&account);
-                serde_json::from_str(&json)
-                    .map(Some)
-                    .map_err(|e| format!("corrupt stored session: {e}"))
+                parse_session(&json).map(Some)
             }
             Err(KeyringError::NoEntry) => Ok(None),
-            Err(err) => Err(map_err(err)),
+            Err(err) => Err(read_err(err)),
         }
     }
 
@@ -222,8 +273,22 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::{dir_tag, session_account, store_key_account};
+        use super::{dir_tag, read_err, session_account, store_key_account, KeyringError, ReadError};
         use std::path::Path;
+
+        #[test]
+        fn only_a_non_utf8_value_reads_as_corrupt() {
+            // A value that isn't UTF-8 is garbage in the store itself: the
+            // restore drops it rather than calling the keyring locked forever.
+            assert!(matches!(read_err(KeyringError::BadEncoding(vec![0xff])), ReadError::Corrupt(_)));
+            // Backend failures (iOS reports a locked Keychain as either) stay
+            // retryable and non-destructive.
+            let platform = KeyringError::PlatformFailure(Box::new(std::io::Error::other("locked")));
+            assert!(matches!(read_err(platform), ReadError::Storage(_)));
+            let access = KeyringError::NoStorageAccess(Box::new(std::io::Error::other("locked")));
+            assert!(matches!(read_err(access), ReadError::Storage(_)));
+            assert!(matches!(read_err(KeyringError::Ambiguous(vec![])), ReadError::Storage(_)));
+        }
 
         #[test]
         fn dir_tag_is_stable_and_path_specific() {
@@ -250,7 +315,7 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use super::{generate_key, SessionInfo};
+    use super::{generate_key, parse_session, ReadError, SessionInfo};
     use std::path::{Path, PathBuf};
 
     fn store_key_path(data_dir: &Path) -> PathBuf {
@@ -274,11 +339,21 @@ mod imp {
         Ok(key)
     }
 
-    pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, String> {
+    /// Classify a failed read. `read_to_string` answers `InvalidData` for a
+    /// file that isn't UTF-8: the value itself is bad. Anything else is I/O.
+    fn read_err(e: std::io::Error) -> ReadError {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            ReadError::Corrupt(format!("stored value is unreadable: {e}"))
+        } else {
+            ReadError::Storage(e.to_string())
+        }
+    }
+
+    pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, ReadError> {
         match std::fs::read_to_string(store_key_path(data_dir)) {
             Ok(k) => Ok(Some(k)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(read_err(e)),
         }
     }
 
@@ -292,13 +367,11 @@ mod imp {
         std::fs::write(session_path(data_dir), json).map_err(|e| e.to_string())
     }
 
-    pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, String> {
+    pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, ReadError> {
         match std::fs::read_to_string(session_path(data_dir)) {
-            Ok(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|e| format!("corrupt stored session: {e}")),
+            Ok(json) => parse_session(&json).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(read_err(e)),
         }
     }
 
@@ -520,7 +593,7 @@ pub fn get_or_create_store_key(data_dir: &Path) -> Result<String, String> {
 }
 
 /// Fetch the existing store-encryption key, or `None` if none is stored.
-pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, String> {
+pub fn get_store_key(data_dir: &Path) -> Result<Option<String>, ReadError> {
     imp::get_store_key(data_dir)
 }
 
@@ -535,7 +608,7 @@ pub fn save_session(data_dir: &Path, session: &SessionInfo) -> Result<(), String
 }
 
 /// Load the persisted Matrix session, or `None` if none is stored.
-pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, String> {
+pub fn load_session(data_dir: &Path) -> Result<Option<SessionInfo>, ReadError> {
     imp::load_session(data_dir)
 }
 
@@ -546,7 +619,23 @@ pub fn clear_session(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_key;
+    use super::{generate_key, parse_session, ReadError};
+
+    #[test]
+    fn unparseable_session_is_corrupt_and_does_not_echo_the_value() {
+        // serde's own message here would be `invalid type: string "syt_secret"`.
+        let Err(ReadError::Corrupt(msg)) = parse_session(r#""syt_secret""#) else {
+            panic!("a value that isn't a session object must read as corrupt");
+        };
+        assert!(!msg.contains("syt_secret"), "error quoted the stored value: {msg}");
+        assert!(matches!(parse_session("not json"), Err(ReadError::Corrupt(_))));
+    }
+
+    #[test]
+    fn stored_session_round_trips() {
+        let json = r#"{"user_id":"@a:b","device_id":"D","access_token":"t","homeserver_url":"https://b"}"#;
+        assert_eq!(parse_session(json).expect("valid session").user_id, "@a:b");
+    }
 
     #[test]
     fn generated_key_is_64_hex_chars() {
