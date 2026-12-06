@@ -2088,6 +2088,17 @@ alongside `openExternalUrl` opened every link twice.
 - Sticker rendering (larger than emoji, centered)
 - Image uploads with thumbnail generation
 - Blurhash placeholders during loading
+- **Animated images pause while the window is hidden or blurred**
+  (`app/gif_pause.ts`), for every `img[data-gif="1"]`: a GIF image message, and
+  any avatar, emoji or space icon whose blob URL `animated_urls.ts` registered as
+  GIF/WebP. A paused image keeps its `src`. It is hidden (`display: none`, which
+  stops the engine animating it) behind a `<canvas>` still frame that holds its
+  box. On focus it shows again (WebKit carries on from the frame it stopped on,
+  Chromium skips to where it would be by now). One still loading at pause time
+  pauses once it loads. Pausing by clearing `src` and restoring it is what made
+  GIFs play several times too fast (#163): each restore reset WebKit's
+  animation, and its stale asynchronous frame decodes then advanced frames on
+  top of the animation timer.
 - Media cache on disk with configurable size limit
 - **Saving media (#124, #125).** The image viewer's toolbar and the message
   menu (right-click / long-press on an image) save the *original* — fetched

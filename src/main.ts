@@ -18,6 +18,7 @@ import { maybeCheckForUpdates, rememberDismissed } from "./app/update_check.js";
 import { updateInstall } from "./ipc/updater.js";
 import { showMainLayout } from "./ui/App.js";
 import { bindSpaceBadges } from "./app/space_badges.js";
+import { setupGifPause } from "./app/gif_pause.js";
 import { initUserColors } from "./app/user_colors.js";
 import { getAppConfig } from "./ipc/app_config.js";
 import { requestUserColors } from "./ipc/user_colors.js";
@@ -204,61 +205,10 @@ components.mobileTopBar.onAvatarClick(() => {
 });
 
 // ── GIF pause/resume on window focus ─────────────────────────────────────────
-// Freeze GIF animations while the window is hidden or blurred to avoid wasting
-// CPU/GPU when the user is not looking at the app.
-//
-// When a loaded GIF is paused we capture its current frame to a <canvas> and
-// hide the <img>. This means scrolling to a paused GIF while unfocused shows
-// the last frame instead of an empty rectangle.
+// Freeze GIF animations while the window is hidden or blurred. See gif_pause.ts
+// for how (and why not by clearing `src` — #163).
 
-const _gifCanvases = new WeakMap<HTMLImageElement, HTMLCanvasElement>();
-
-function pauseGifs(): void {
-  document.querySelectorAll<HTMLImageElement>('img[data-gif="1"]').forEach((img) => {
-    if (img.dataset.gifSrc || !img.hasAttribute("src")) return;
-    img.dataset.gifSrc = img.getAttribute("src") ?? "";
-
-    // If the image is already decoded, capture the current frame as a canvas
-    // placeholder so the user sees a still frame instead of a blank box.
-    if (img.complete && img.naturalWidth > 0 && img.parentNode) {
-      const canvas = document.createElement("canvas");
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      canvas.className = img.className;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        img.parentNode.insertBefore(canvas, img);
-        img.style.display = "none";
-        _gifCanvases.set(img, canvas);
-      }
-    }
-
-    img.removeAttribute("src");
-  });
-}
-
-function resumeGifs(): void {
-  document.querySelectorAll<HTMLImageElement>('img[data-gif="1"]').forEach((img) => {
-    if (!img.dataset.gifSrc) return;
-
-    const canvas = _gifCanvases.get(img);
-    if (canvas) {
-      canvas.remove();
-      _gifCanvases.delete(img);
-      img.style.display = "";
-    }
-
-    img.src = img.dataset.gifSrc;
-    delete img.dataset.gifSrc;
-  });
-}
-
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) pauseGifs(); else resumeGifs();
-});
-window.addEventListener("blur", pauseGifs);
-window.addEventListener("focus", resumeGifs);
+setupGifPause();
 
 // ── Global error handler ──────────────────────────────────────────────────────
 
