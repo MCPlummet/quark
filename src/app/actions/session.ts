@@ -133,32 +133,44 @@ export async function login(homeserver: string, username: string, password: stri
   }
 }
 
-/** The message shown when secure storage can't be read at startup. Mobile
- *  retries on its own once the device is unlocked (see `restore_retry.ts`);
- *  desktop needs the user to unlock their keyring first. */
+/** The message shown when secure storage can't be read at startup. Each
+ *  platform's has to promise only what will actually happen:
+ *
+ *  - iOS retries by itself once the device is unlocked (`restore_retry.ts`);
+ *  - Android keeps secrets in app-private files that are never locked, so an
+ *    unreadable one is an I/O failure that no unlock will cure;
+ *  - a desktop keyring is unlocked by the user, and nothing tells Quark when,
+ *    so only a restart picks the session back up. */
 async function lockedStorageMessage(): Promise<string> {
   let platform = "";
   try { platform = await getPlatform(); } catch { /* fall through to desktop wording */ }
-  if (platform === "ios" || platform === "android") {
+  if (platform === "ios") {
     return "Your device was locked when Quark started, so it couldn't read your " +
       "saved login yet. Quark will resume your session as soon as it can.";
   }
+  if (platform === "android") {
+    return "Quark couldn't read your saved login from its app storage. Restart " +
+      "Quark to try again.";
+  }
   return "Secure storage is locked. Unlock your system keyring (GNOME Keyring / " +
-    "KWallet on Linux, Keychain on macOS) and Quark will resume your session — " +
-    "or restart Quark if it doesn't.";
+    "KWallet on Linux, Keychain on macOS), then restart Quark to resume your " +
+    "session.";
 }
 
 /**
- * Attempt to restore a previously saved session. Call this on startup before
- * showing the login form, and again from `armRestoreRetry` while it answers
- * `"locked"`.
+ * Attempt to restore a previously saved session. `startSessionRestore` calls
+ * this on startup before the login form shows, and again as a retry
+ * (`isRetry`) while it answers `"locked"`.
  *
  * - `"restored"` — the main layout is showing and sync can start;
  * - `"login"` — nothing usable to restore; the login form stays up;
  * - `"locked"` — secure storage couldn't be read. Nothing was touched, so a
  *   later attempt may still succeed.
  */
-export async function attemptSessionRestore(components: import("../../ui/App.js").AppComponents): Promise<RestoreAttempt> {
+export async function attemptSessionRestore(
+  components: import("../../ui/App.js").AppComponents,
+  isRetry = false,
+): Promise<RestoreAttempt> {
   // Scrub any plaintext session left by a pre-keyring build before doing
   // anything else — those users are sent through a fresh (encrypted) login.
   clearLegacySession();
@@ -184,12 +196,17 @@ export async function attemptSessionRestore(components: import("../../ui/App.js"
     case "Unavailable":
       // The keyring is locked/unreachable. Crucially, do NOT clear anything: a
       // transient lock must not destroy the encrypted local store. Show login
-      // with guidance; the caller arms a retry for when storage unlocks.
-      getComponents().loginScreen.setStatus(await lockedStorageMessage(), "error");
+      // with guidance. Only the startup attempt says so: by the time a retry
+      // runs, the status line may hold a manual login's error, which matters
+      // more than repeating this.
+      if (!isRetry) {
+        getComponents().loginScreen.setStatus(await lockedStorageMessage(), "error");
+      }
       return "locked";
     case "Invalid":
-      // A stored session existed but is unusable (missing key, bad token). Drop
-      // it so the next launch starts from a clean login instead of looping.
+      // A stored session existed but is unusable (missing key, corrupt value,
+      // bad token). Drop it so the next launch starts from a clean login
+      // instead of looping.
       try { await ipcClearStoredSession(); } catch { /* best effort */ }
       return "login";
   }

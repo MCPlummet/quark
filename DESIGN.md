@@ -596,13 +596,28 @@ their phone to a login screen only a relaunch would clear. Two layers fix it:
   every successful read migrates an item an older build wrote, with one atomic
   `SecItemUpdate` of its accessibility. Reads and deletes still use `keyring`.
 - Before the first unlock after a reboot nothing is readable whatever the
-  class, so `Unavailable` arms a retry (`src/app/restore_retry.ts`) instead of
-  telling the user to restart. `main.mm` calls `quark_protected_data_available`
-  on `UIApplicationProtectedDataDidBecomeAvailable` and on becoming active,
-  which emits `quark://protected-data/available`; `visibilitychange` to visible
-  is the portable fallback on every platform. The retry disarms on any answer
-  but "still locked", or once the user signs in by hand. `Unavailable` never
-  wipes local state, so retrying is always safe.
+  class, so on iOS `Unavailable` keeps a retry going (`src/app/restore_retry.ts`)
+  instead of telling the user to restart. `main.mm` calls
+  `quark_protected_data_available` on `UIApplicationProtectedDataDidBecomeAvailable`
+  and on becoming active, which emits `quark://protected-data/available`;
+  `visibilitychange` to visible is the fallback. Both are subscribed before the
+  startup restore runs, so an unlock that lands while it is still in flight (iOS
+  can suspend the webview between the failed read and its answer) queues a
+  retry instead of being lost. The retry stops on any answer but "still
+  locked", or once the user signs in by hand. `Unavailable` never wipes local
+  state, so retrying is always safe.
+- A manual login runs with the retry held off (`SessionRestore.hold`): an
+  attempt already in flight finishes first, and none starts until the login
+  settles. Login wipes local state before it saves the new session, so a
+  restore beside it could clear the new store, delete the new session as
+  `Invalid`, or build a second client over it.
+- Only iOS retries. Android's secrets are app-private files that never lock, so
+  `Unavailable` there is an I/O failure; a desktop keyring is unlocked by the
+  user with no signal to Quark, and on Linux each read of a locked collection
+  reopens the unlock prompt. Both keep the "restart Quark" guidance.
+- Only a storage failure is `Unavailable`. A value that was read but is
+  unusable — not UTF-8, or not a session's JSON (`secrets::ReadError::Corrupt`)
+  — is `Invalid`: no retry would read it differently.
 
 What the extension cannot do is decline to show a notification. The only
 mechanism that can suppress a pushed notification is a server-side push rule
