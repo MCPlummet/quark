@@ -543,9 +543,36 @@ handle the app has on those is the `threadIdentifier` the NSE stamps, so
 and `cancel_room` calls both removals; the two sets are disjoint. Read a room
 on the device and its stack clears immediately; read it elsewhere and the stack
 clears when the receipt reaches this device's sync — on launch or resume for a
-suspended app, since nothing here can run before then (see the Signal
-comparison: their gateway pushes read-syncs as NSE-waking alerts, which for us
-would be a Sygnal patch, deliberately not taken on).
+suspended app, unless the gateway runs the counts-push patch below.
+
+**Read elsewhere while locked (#58).** Signal pushes read-syncs as alerts that
+wake the extension, and Quark does the same with a Sygnal patch,
+`contrib/sygnal/counts-push-as-alert.patch`. It adds a per-app
+`counts_push_as_alert: true` option. With it, the counts-only push Synapse sends
+when a read receipt moves the badge goes out as a `mutable-content` alert
+carrying `unread_count`, with no badge and no sound. Without it, Sygnal sends
+`{"aps": {"badge": N}}`, which runs no code. Apps that don't opt in are
+unaffected, and so are pushers that aren't `event_id_only`.
+
+That push **names no room**. Synapse's `_send_badge` body is
+`{"id": "", "type": null, "counts": {"unread": N}}`, and N is the account-wide
+total. (The Android dismiss path in `push_wake.rs`, which expects a room id, is
+therefore inert on Synapse.) The extension (`CountsPush`) treats a push with
+`unread_count` and no `event_id` as a counts push:
+
+- **Total zero**: it removes every delivered notification whose
+  `threadIdentifier` is a room id. No network or credentials are needed.
+- **Total above zero**: it runs one `/sync` (`timeout=0`,
+  `set_presence=offline`, filtered to the rooms that still have notifications
+  on screen, everything but a one-event timeline stripped out) and removes the
+  rooms whose `notification_count` is 0. If there are no credentials or the
+  request fails, nothing is cleared.
+
+Either way it hands back empty `UNNotificationContent`, which iOS declines to
+display. Apple doesn't document that suppression. Re-test it on each major iOS
+release, because if it stops working, every read on another device will show a
+blank notification. Until the gateway runs the patch, no push of this shape
+arrives and the path stays dormant.
 
 **Taps route through Android's pipeline.** tauri-plugin-notification owns the
 `UNUserNotificationCenter` delegate, and its `didReceive` deliberately ignores
