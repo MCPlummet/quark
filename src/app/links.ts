@@ -134,7 +134,19 @@ export function appendLinkifiedText(container: HTMLElement, text: string): void 
  * variation of "activate this link" ends up in the system browser.
  */
 function findExternalAnchor(e: Event): { anchor: HTMLAnchorElement; href: string } | null {
-  const target = e.target as Element | null;
+  return externalAnchorAt(e.target);
+}
+
+/**
+ * The external link a pointer event landed on, if any — what the message
+ * context menu's "Open link" / "Copy link" rows act on.
+ */
+export function externalLinkAt(target: EventTarget | null): string | null {
+  return externalAnchorAt(target)?.href ?? null;
+}
+
+function externalAnchorAt(t: EventTarget | null): { anchor: HTMLAnchorElement; href: string } | null {
+  const target = t as Element | null;
   if (!target || typeof target.closest !== "function") return null;
   const anchor = target.closest<HTMLAnchorElement>("a[href]");
   if (!anchor) return null;

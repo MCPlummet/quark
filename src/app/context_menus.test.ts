@@ -125,6 +125,20 @@ describe("buildMenu", () => {
     });
     expect(shape(entries)).toEqual(["[selection]", "Search web for “quark”"]);
   });
+
+  it("opens with a link section when the right-click landed on a link", () => {
+    const entries = buildMenu("message", ctx(), {
+      ...MESSAGE_HANDLERS,
+      "open-link": noop,
+      "copy-link": noop,
+    });
+    expect(shape(entries).slice(0, 4)).toEqual(["[link]", "Open link", "Copy link", "[respond]"]);
+    expect(item(entries, "Open link")?.hint).toBe("↗");
+  });
+
+  it("leaves the link section out when no link was right-clicked", () => {
+    expect(shape(buildMenu("message", ctx(), MESSAGE_HANDLERS))).not.toContain("[link]");
+  });
 });
 
 describe("compose menu", () => {
