@@ -1,3 +1,9 @@
+// matrix-sdk 0.20 sends through reqwest 0.13, whose response future is nested
+// several tower layers deep (retry, redirect, decompression). Proving the sync
+// loop's future `Send` for `tokio::spawn` walks that whole type and overflows
+// the default limit of 128.
+#![recursion_limit = "256"]
+
 pub mod apns;
 pub mod clipboard_files;
 pub mod commands;

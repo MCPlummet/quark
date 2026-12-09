@@ -13,7 +13,7 @@
 
 use matrix_sdk::{
     ruma::{
-        api::client::{error::ErrorKind, state::get_state_events_for_key},
+        api::{client::state::get_state_event_for_key, error::ErrorKind},
         events::{AnyGlobalAccountDataEventContent, GlobalAccountDataEventType, StateEventType},
         serde::Raw,
         RoomId,
@@ -568,7 +568,7 @@ async fn stored_account_data(client: &Client, event_type: &str) -> Value {
 async fn write_account_data(client: &Client, event_type: &str, content: &Value) -> Result<(), String> {
     let raw: Raw<AnyGlobalAccountDataEventContent> = Raw::new(content)
         .map_err(|e| format!("Couldn't encode {event_type}: {e}"))?
-        .cast();
+        .cast_unchecked();
     client
         .account()
         .set_account_data_raw(GlobalAccountDataEventType::from(event_type), raw)
@@ -579,15 +579,13 @@ async fn write_account_data(client: &Client, event_type: &str, content: &Value) 
 
 /// A room pack read from the server, not the store: the base for an edit.
 async fn read_room_pack_fresh(client: &Client, room_id: &str, state_key: &str) -> Result<Value, String> {
-    let request = get_state_events_for_key::v3::Request::new(
+    let request = get_state_event_for_key::v3::Request::new(
         parse_room_id(room_id)?,
         StateEventType::from(ROOM_PACK_EVENT),
         state_key.to_owned(),
     );
-    match client.send(request, None).await {
-        Ok(response) => response
-            .content
-            .deserialize_as::<Value>()
+    match client.send(request).await {
+        Ok(response) => serde_json::from_str::<Value>(response.event_or_content.get())
             .map_err(|e| format!("Couldn't read the pack: {e}")),
         Err(e) if e.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(Value::Object(Map::new())),
         Err(e) => Err(format!("Couldn't read the pack: {e}")),
@@ -713,8 +711,9 @@ pub async fn get_room_packs(client: &Client, room_id: &str) -> Result<RoomPacks,
     let room = joined_room(client, room_id)?;
     let can_edit = match client.user_id() {
         Some(me) => room
-            .can_user_send_state(me, StateEventType::from(ROOM_PACK_EVENT))
+            .power_levels()
             .await
+            .map(|levels| levels.user_can_send_state(me, StateEventType::from(ROOM_PACK_EVENT)))
             .unwrap_or(false),
         None => false,
     };
@@ -777,7 +776,7 @@ pub async fn upload_pack_media(client: &Client, data_base64: &str, mimetype: &st
         .media()
         .upload(&mime, bytes, None)
         .await
-        .map_err(|e| crate::matrix::media::map_upload_http_error("Failed to upload the image", &e, size))?;
+        .map_err(|e| crate::matrix::media::map_upload_sdk_error("Failed to upload the image", &e, size))?;
     Ok(response.content_uri.to_string())
 }
 

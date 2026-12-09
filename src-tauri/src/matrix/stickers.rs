@@ -98,7 +98,7 @@ pub async fn send_sticker(
         .await
         .map_err(|e| format!("Failed to send sticker: {e}"))?;
 
-    let event_id = response.event_id.to_string();
+    let event_id = response.response.event_id.to_string();
     info!(event_id = %event_id, sticker = %sticker.shortcode, "Sticker sent");
     Ok(event_id)
 }

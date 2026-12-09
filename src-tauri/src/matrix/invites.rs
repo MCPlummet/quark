@@ -5,6 +5,7 @@
 //! rules, the inviter's member event), so every field here is optional except
 //! the room ID, and nothing in this module touches the network to read one.
 
+use matrix_sdk::deserialized_responses::SyncOrStrippedState;
 use matrix_sdk::{Client, RoomDisplayName, RoomState};
 use matrix_sdk::ruma::RoomId;
 use serde::{Deserialize, Serialize};
@@ -52,12 +53,15 @@ pub async fn get_invites(client: &Client) -> Result<Vec<InviteInfo>, String> {
             .map(|d| d.invitee.event().sender().to_string());
         let is_direct = details
             .as_ref()
-            .and_then(|d| d.invitee.event().original_content().and_then(|c| c.is_direct))
+            .and_then(|d| match d.invitee.event().as_ref() {
+                SyncOrStrippedState::Sync(e) => e.as_original().and_then(|e| e.content.is_direct),
+                SyncOrStrippedState::Stripped(e) => e.content.is_direct,
+            })
             .unwrap_or(false);
 
         invites.push(InviteInfo {
             room_id: room.room_id().to_string(),
-            name: room.compute_display_name().await.ok().and_then(real_name),
+            name: room.display_name().await.ok().and_then(real_name),
             topic: room.topic(),
             avatar_url: room.avatar_url().map(|u| u.to_string()),
             canonical_alias: room.canonical_alias().map(|a| a.to_string()),
@@ -66,11 +70,11 @@ pub async fn get_invites(client: &Client) -> Result<Vec<InviteInfo>, String> {
             is_direct,
             is_space: room.is_space(),
             // The stored value, which the stripped `m.room.encryption` sets —
-            // not `Room::is_encrypted`, which asks the server whenever a sync
+            // not `Room::latest_encryption_state`, which asks the server whenever a sync
             // has not marked the encryption state known. Stripped state never
             // does, and the server refuses a non-member's state read, so that
             // was a failing request per invite on every refresh.
-            is_encrypted: matrix_sdk::BaseRoom::is_encrypted(&room),
+            is_encrypted: room.encryption_state().is_encrypted(),
         });
     }
     // Stable order for the dialog: the server gives no invite timestamp in

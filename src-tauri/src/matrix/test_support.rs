@@ -14,7 +14,8 @@
 //! `RECONCILED`), and tests share the process: give each test its own room IDs.
 
 use matrix_sdk::config::SyncSettings;
-use matrix_sdk::matrix_auth::{MatrixSession, MatrixSessionTokens};
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::ruma::api::MatrixVersion;
 use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, SessionMeta};
@@ -47,8 +48,8 @@ impl TestHomeserver {
                     user_id: ME.try_into().expect("user ID"),
                     device_id: "QUARKTEST".into(),
                 },
-                tokens: MatrixSessionTokens { access_token: "token".into(), refresh_token: None },
-            })
+                tokens: matrix_sdk::SessionTokens { access_token: "token".into(), refresh_token: None },
+            }, RoomLoadSettings::default())
             .await
             .expect("restore test session");
         Self { server, client }

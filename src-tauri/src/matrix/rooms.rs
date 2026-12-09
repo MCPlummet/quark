@@ -1,4 +1,5 @@
 use matrix_sdk::{
+    deserialized_responses::SyncOrStrippedState,
     notification_settings::RoomNotificationMode,
     room::RoomMemberRole,
     ruma::{
@@ -301,7 +302,7 @@ pub async fn get_home_data(
         tasks.spawn(async move {
             let _permit = permit;
             let room_id = room.room_id().to_string();
-            let name = room.compute_display_name().await.ok().map(|n| n.to_string());
+            let name = room.display_name().await.ok().map(|n| n.to_string());
             let dm_user_id = room
                 .direct_targets()
                 .into_iter()
@@ -437,11 +438,11 @@ pub async fn get_rooms(client: &Client, recency: &RecencyState) -> Result<Vec<Ro
                     .get_user_defined_room_notification_mode(room.room_id())
                     .await,
             );
-            let name = room.compute_display_name().await.ok().map(|n| n.to_string());
+            let name = room.display_name().await.ok().map(|n| n.to_string());
             let topic = room.topic();
             let avatar_url = room.avatar_url().map(|url| url.to_string());
             let is_direct = room.is_direct().await.unwrap_or(false);
-            let is_encrypted = room.is_encrypted().await.unwrap_or(false);
+            let is_encrypted = room.latest_encryption_state().await.map(|s| s.is_encrypted()).unwrap_or(false);
             let member_count = room.joined_members_count();
 
             let unread = RoomUnread::from(room.unread_notification_counts());
@@ -613,7 +614,7 @@ pub async fn get_room_members(client: &Client, room_id: &str) -> Result<Vec<Room
         .iter()
         .map(|m| {
             let power_level = match m.suggested_role_for_power_level() {
-                RoomMemberRole::Administrator => "admin",
+                RoomMemberRole::Creator | RoomMemberRole::Administrator => "admin",
                 RoomMemberRole::Moderator => "mod",
                 RoomMemberRole::User => "member",
             };
@@ -646,14 +647,14 @@ pub async fn set_typing(client: &Client, room_id: &str, typing: bool) -> Result<
     if room.state() != RoomState::Joined {
         return Err(format!("Not joined to room {room_id}"));
     }
-    let typing = if typing { Typing::Yes(TYPING_TIMEOUT) } else { Typing::No };
+    let typing = if typing { Typing::Yes(create_typing_event::v3::TypingInfo::new(TYPING_TIMEOUT)) } else { Typing::No };
     let request = create_typing_event::v3::Request::new(
         room.own_user_id().to_owned(),
         room_id,
         typing,
     );
     client
-        .send(request, None)
+        .send(request)
         .await
         .map_err(|e| format!("Failed to send typing notice: {e}"))?;
     Ok(())
@@ -680,7 +681,7 @@ pub async fn mark_room_read(client: &Client, room_id: &str, send_public: bool) -
         .map_err(|e| format!("Failed to fetch messages for read receipt: {e}"))?;
 
     if let Some(event) = messages.chunk.first() {
-        let event_id = event.kind.event_id().ok_or("Latest event has no ID")?;
+        let event_id = event.event_id().ok_or("Latest event has no ID")?;
         // Send public read receipt (visible to other users) unless the privacy
         // setting opts out.
         if send_public {
@@ -736,7 +737,7 @@ pub async fn get_room_receipts(client: &Client, room_id: &str) -> Result<Vec<Rea
 
     // Cheap local-store member enumeration (no network round-trip).
     let mut user_ids = client
-        .store()
+        .state_store()
         .get_user_ids(room.room_id(), RoomMemberships::JOIN)
         .await
         .map_err(|e| format!("Failed to load room members: {e}"))?;
@@ -754,12 +755,12 @@ pub async fn get_room_receipts(client: &Client, room_id: &str) -> Result<Vec<Rea
         tasks.spawn(async move {
             let _permit = permit;
             let unthreaded = room
-                .load_user_receipt(EventReceiptType::Read, ReceiptThread::Unthreaded, &uid)
+                .load_user_receipt(EventReceiptType::Read, &ReceiptThread::Unthreaded, &uid)
                 .await
                 .ok()
                 .flatten();
             let main = room
-                .load_user_receipt(EventReceiptType::Read, ReceiptThread::Main, &uid)
+                .load_user_receipt(EventReceiptType::Read, &ReceiptThread::Main, &uid)
                 .await
                 .ok()
                 .flatten();
@@ -1046,7 +1047,11 @@ pub async fn set_room_nickname(
     // Start from the current join event so the per-room avatar survives.
     let mut content = current
         .as_ref()
-        .and_then(|m| m.event().original_content().cloned())
+        .and_then(|m| match m.event().as_ref() {
+            // A joined room's own membership always comes from sync, not stripped state.
+            SyncOrStrippedState::Sync(e) => e.as_original().map(|e| e.content.clone()),
+            SyncOrStrippedState::Stripped(_) => None,
+        })
         .filter(|c| c.membership == MembershipState::Join)
         .unwrap_or_else(|| RoomMemberEventContent::new(MembershipState::Join));
     content.displayname = nickname;

@@ -812,7 +812,7 @@ impl Collector {
             (ReceiptType::ReadPrivate, ReceiptThread::Main),
         ] {
             found.push(
-                room.load_user_receipt(receipt_type, thread, room.own_user_id())
+                room.load_user_receipt(receipt_type, &thread, room.own_user_id())
                     .await
                     .ok()
                     .flatten()
@@ -1068,11 +1068,11 @@ async fn wake_sync(
     // resent a chunk of timeline instead. One or two is ordinary; all of them
     // means this wake did an initial-sync's worth of work, which the
     // read-marker filter would hide by dropping every event it produced.
-    let limited = response.rooms.join.values().filter(|r| r.timeline.limited).count();
+    let limited = response.rooms.joined.values().filter(|r| r.timeline.limited).count();
     if limited > 0 {
         tracing::info!(
             "Push wake: {limited} of {} joined rooms returned a limited timeline",
-            response.rooms.join.len()
+            response.rooms.joined.len()
         );
     }
 

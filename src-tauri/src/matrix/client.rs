@@ -165,7 +165,7 @@ pub async fn restore_session_from_info(
     client: &Client,
     session: &SessionInfo,
 ) -> Result<(), String> {
-    use matrix_sdk::matrix_auth::MatrixSession;
+    use matrix_sdk::authentication::matrix::MatrixSession;
     use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, UserId};
 
     let user_id: OwnedUserId = UserId::parse(&session.user_id)
@@ -177,7 +177,7 @@ pub async fn restore_session_from_info(
             user_id,
             device_id,
         },
-        tokens: matrix_sdk::matrix_auth::MatrixSessionTokens {
+        tokens: matrix_sdk::SessionTokens {
             access_token: session.access_token.clone(),
             refresh_token: None,
         },
@@ -269,7 +269,7 @@ const MAX_BACKOFF_SECS: u64 = 120;
 /// happened.
 pub async fn stored_sync_token(client: &Client) -> Option<String> {
     client
-        .store()
+        .state_store()
         .get_kv_data(matrix_sdk_base::StateStoreDataKey::SyncToken)
         .await
         .ok()
@@ -473,14 +473,12 @@ fn spawn_sync_loop(
         }
     }
 
-    // Enable the global event cache + persistent storage so message search can
-    // read locally-cached events offline (and they survive restarts). Both are
-    // idempotent and cheap; log on error but never block sync startup.
-    if let Err(e) = client.event_cache().subscribe() {
-        warn!("Failed to subscribe event cache: {e}");
-    }
-    if let Err(e) = client.event_cache().enable_storage() {
-        warn!("Failed to enable event cache storage: {e}");
+    // Message search reads locally cached events offline, so it needs the
+    // event cache. The matrix-sdk 0.20 builder enables it by default
+    // (`ClientBuilder::with_event_cache`) and persists it in the SQLite store,
+    // so there is nothing to switch on here. Warn if a build ever turns it off.
+    if client.event_cache().is_none() {
+        warn!("Event cache is disabled; offline message search will find nothing");
     }
 
     // Held from here until the new handle is stored: see `only_if_running`.

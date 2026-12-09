@@ -760,7 +760,7 @@ pub async fn register(
         profile_tag: state.profile_tag.clone(),
         lang: "en".to_owned(),
     };
-    let result = client.pusher().set(registration.to_pusher()).await;
+    let result = client.pusher().set(registration.to_pusher(), false).await;
 
     if result.is_ok() {
         // The one line that proves the homeserver holds a pusher for this

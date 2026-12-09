@@ -1025,7 +1025,7 @@ async fn send_raw_cancel(
         TransactionId::new(),
         messages,
     );
-    client.send(request, None).await.map_err(|e| format!("send cancel: {e}"))?;
+    client.send(request).await.map_err(|e| format!("send cancel: {e}"))?;
     info!(flow_id, other_device = %device_id, "verification: sent cancel for a request the SDK dropped");
     Ok(())
 }

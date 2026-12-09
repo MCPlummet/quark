@@ -100,7 +100,7 @@ fn encrypt_for_room_state(is_encrypted: Option<bool>) -> bool {
 
 /// Whether attachments sent to `room` must be encrypted before upload.
 async fn room_needs_encryption(room: &Room) -> bool {
-    encrypt_for_room_state(room.is_encrypted().await.ok())
+    encrypt_for_room_state(room.latest_encryption_state().await.ok().map(|s| s.is_encrypted()))
 }
 
 /// Turn a failed upload into the message the user sees.
@@ -142,26 +142,18 @@ fn format_megabytes(bytes: usize) -> String {
 /// it arrived in.
 fn client_api_upload_error(
     context: &str,
-    api: Option<&matrix_sdk::ruma::api::client::Error>,
+    api: Option<&matrix_sdk::ruma::api::error::Error>,
     size_bytes: usize,
     raw: &dyn std::fmt::Display,
 ) -> String {
-    use matrix_sdk::ruma::api::client::error::ErrorKind;
+    use matrix_sdk::ruma::api::error::ErrorKind;
     let status = api.map(|e| e.status_code.as_u16());
     let too_large = api.is_some_and(|e| matches!(e.error_kind(), Some(ErrorKind::TooLarge)));
     upload_error_message(context, status, too_large, size_bytes, &raw.to_string())
 }
 
-/// Map a plain (`Media::upload`) upload failure.
-pub(crate) fn map_upload_http_error(
-    context: &str,
-    e: &matrix_sdk::HttpError,
-    size_bytes: usize,
-) -> String {
-    client_api_upload_error(context, e.as_client_api_error(), size_bytes, e)
-}
-
-/// Map an encrypted-upload or avatar-upload failure.
+/// Map an upload failure. Plain, encrypted and avatar uploads all report
+/// `matrix_sdk::Error` as of matrix-sdk 0.20.
 pub(crate) fn map_upload_sdk_error(
     context: &str,
     e: &matrix_sdk::Error,
@@ -190,7 +182,7 @@ pub async fn upload_media(
         let size = data.len();
         let mut cursor = std::io::Cursor::new(data);
         let file = client
-            .upload_encrypted_file(&mime, &mut cursor)
+            .upload_encrypted_file(&mut cursor)
             .await
             .map_err(|e| map_upload_sdk_error("Failed to upload encrypted media", &e, size))?;
         info!(url = %file.url, "Media uploaded (encrypted)");
@@ -219,7 +211,7 @@ async fn upload_plain(
         .media()
         .upload(mime, data, None)
         .await
-        .map_err(|e| map_upload_http_error("Failed to upload media", &e, size))?;
+        .map_err(|e| map_upload_sdk_error("Failed to upload media", &e, size))?;
     Ok(response.content_uri)
 }
 
@@ -441,7 +433,7 @@ where
     let size = data.len();
     if room_needs_encryption(room).await {
         let mut cursor = std::io::Cursor::new(data);
-        let request = client.upload_encrypted_file(&mime, &mut cursor);
+        let request = client.upload_encrypted_file(&mut cursor);
         let progress = request.subscribe_to_send_progress();
         let pump = spawn_progress_pump(progress, on_progress);
 
@@ -462,7 +454,7 @@ where
     pump.abort();
 
     let response =
-        response.map_err(|e| map_upload_http_error("Failed to upload media", &e, size))?;
+        response.map_err(|e| map_upload_sdk_error("Failed to upload media", &e, size))?;
 
     info!(url = %response.content_uri, "Media uploaded (with progress)");
     Ok(MediaSource::Plain(response.content_uri))
@@ -537,7 +529,7 @@ mod tests {
 
     #[test]
     fn client_api_413_error_routes_to_size_message() {
-        use matrix_sdk::ruma::api::client::error::{Error, ErrorBody};
+        use matrix_sdk::ruma::api::error::{Error, ErrorBody};
         let err = Error::new(
             matrix_sdk::ruma::exports::http::StatusCode::PAYLOAD_TOO_LARGE,
             ErrorBody::NotJson {
@@ -552,8 +544,8 @@ mod tests {
     }
 
     /// A 413 with a non-JSON body, wrapped the way matrix-sdk hands it back.
-    fn non_json_413() -> matrix_sdk::ruma::api::client::Error {
-        use matrix_sdk::ruma::api::client::error::{Error, ErrorBody};
+    fn non_json_413() -> matrix_sdk::ruma::api::error::Error {
+        use matrix_sdk::ruma::api::error::{Error, ErrorBody};
         Error::new(
             matrix_sdk::ruma::exports::http::StatusCode::PAYLOAD_TOO_LARGE,
             ErrorBody::NotJson {
@@ -565,23 +557,17 @@ mod tests {
         )
     }
 
-    fn wrap_http(err: matrix_sdk::ruma::api::client::Error) -> matrix_sdk::HttpError {
+    fn wrap_http(err: matrix_sdk::ruma::api::error::Error) -> matrix_sdk::HttpError {
         use matrix_sdk::ruma::api::error::FromHttpResponseError;
         use matrix_sdk::RumaApiError;
-        matrix_sdk::HttpError::Api(FromHttpResponseError::Server(RumaApiError::ClientApi(err)))
+        matrix_sdk::HttpError::Api(Box::new(FromHttpResponseError::Server(RumaApiError::MatrixError(err))))
     }
 
     // Pins the real unwrapping, so a matrix-sdk upgrade that changes the error
     // nesting fails here instead of bringing back "[413] <non-json-bytes>".
     #[test]
-    fn plain_upload_http_413_maps_through_sdk_wrappers() {
-        let msg = map_upload_http_error("Failed to upload media", &wrap_http(non_json_413()), 59_000_000);
-        assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
-    }
-
-    #[test]
-    fn encrypted_upload_sdk_413_maps_through_sdk_wrappers() {
-        let e = matrix_sdk::Error::Http(wrap_http(non_json_413()));
+    fn upload_sdk_413_maps_through_sdk_wrappers() {
+        let e = matrix_sdk::Error::Http(Box::new(wrap_http(non_json_413())));
         let msg = map_upload_sdk_error("Failed to upload encrypted media", &e, 59_000_000);
         assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
     }

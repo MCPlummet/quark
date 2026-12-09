@@ -1894,7 +1894,7 @@ pub async fn get_url_preview(
         #[allow(deprecated)]
         let request = PreviewRequest::new(url.clone());
         #[allow(deprecated)]
-        client.send(request, None).await
+        client.send(request).await
     };
 
     if let Ok(response) = hs_result {
@@ -2521,7 +2521,7 @@ pub async fn set_presence_status(
     let mut req = SetPresenceRequest::new(user_id, PresenceState::Online);
     req.status_msg = if status_msg.is_empty() { None } else { Some(status_msg) };
     client
-        .send(req, None)
+        .send(req)
         .await
         .map_err(|e| format!("Failed to set presence: {e}"))?;
     Ok(())
@@ -2550,7 +2550,7 @@ pub async fn get_presence_status(
         .map_err(|e| format!("Invalid user ID: {e}"))?;
     let req = GetPresenceRequest::new(uid);
     let resp = client
-        .send(req, None)
+        .send(req)
         .await
         .map_err(|e| format!("Failed to fetch presence: {e}"))?;
     Ok(PresenceInfo {
@@ -3172,7 +3172,7 @@ pub struct EventCacheDiagnostics {
 }
 
 /// Build an [`EventCacheDiagnostics`] snapshot. Iterates joined rooms and reads
-/// each room's cached event count via the same `event_cache().subscribe()`
+/// each room's cached event count via the same `room_event_cache` + `subscribe()`
 /// pattern message search uses; per-room errors are skipped (best-effort) so one
 /// bad room can't fail the whole snapshot. Note this subscribes each room's
 /// cache into memory, which is acceptable for an on-demand debug command.
@@ -3190,7 +3190,7 @@ pub async fn get_event_cache_diagnostics(
     let mut total_cached_events = 0usize;
 
     for room in rooms {
-        let Ok((room_cache, _drop_handles)) = room.event_cache().await else {
+        let Ok((room_cache, _drop_handles)) = crate::matrix::timeline::room_event_cache(&room).await else {
             continue;
         };
         let Ok((events, _updates)) = room_cache.subscribe().await else {
@@ -3240,13 +3240,12 @@ pub async fn clear_event_cache(
     index_state: State<'_, crate::search_index::SearchIndexState>,
 ) -> Result<(), String> {
     let client = get_client(&state)?;
-    let store = client.event_cache_store();
-    let locked = store
-        .lock()
-        .await
-        .map_err(|e| format!("Event cache store lock failed: {e}"))?;
-    locked
-        .clear_all_rooms_chunks()
+    // Through the event cache rather than its store, so live room views are
+    // told they were cleared instead of holding events the store no longer has.
+    client
+        .event_cache()
+        .ok_or("Event cache is disabled")?
+        .clear_all_rooms()
         .await
         .map_err(|e| format!("Failed to clear event cache: {e}"))?;
     // Also wipe the search index — it's the other half of the "search cache" and
@@ -3378,7 +3377,7 @@ async fn set_room_mute(
             .await
     } else if let Some(room) = client.get_room(&parsed) {
         // Unmuting needs the room's shape to know which default to restore.
-        let is_encrypted: IsEncrypted = room.is_encrypted().await.unwrap_or(false).into();
+        let is_encrypted: IsEncrypted = room.latest_encryption_state().await.map(|s| s.is_encrypted()).unwrap_or(false).into();
         // The SDK defines one-to-one as exactly two members, not as "is a DM" —
         // it selects between the `.m.rule.room_one_to_one` and `.m.rule.message`
         // defaults, so a DM that grew a third member is no longer one-to-one.

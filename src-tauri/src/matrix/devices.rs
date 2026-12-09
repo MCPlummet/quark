@@ -128,7 +128,7 @@ pub async fn delete_devices(
 
             let user_id = client.user_id().ok_or("Not logged in")?;
             let mut pw = uiaa::Password::new(
-                uiaa::UserIdentifier::UserIdOrLocalpart(user_id.localpart().to_owned()),
+                uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user_id.localpart().to_owned())),
                 pwd,
             );
             pw.session = uiaa_info.session.clone();

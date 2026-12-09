@@ -82,8 +82,17 @@ pub fn is_room_list_event(event_type: &str, state_key: Option<&str>, own_user_id
     state_key.is_some() && ROOM_LIST_STATE_TYPES.contains(&event_type)
 }
 
+/// A sync's state changes for one room. Which variant the server sent (state
+/// before the timeline, or after it) doesn't matter here: either lists the
+/// state events worth looking at.
+fn state_events(state: &matrix_sdk::sync::State) -> &[matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>] {
+    match state {
+        matrix_sdk::sync::State::Before(events) | matrix_sdk::sync::State::After(events) => events,
+    }
+}
+
 fn raw_is_room_list_event<T>(raw: &Raw<T>, own_user_id: &str) -> bool {
-    raw.deserialize_as::<EventHead>()
+    raw.deserialize_as_unchecked::<EventHead>()
         .map(|head| is_room_list_event(&head.kind, head.state_key.as_deref(), own_user_id))
         .unwrap_or(false)
 }
@@ -103,14 +112,14 @@ fn raw_is_room_list_account_data<T>(raw: &Raw<T>) -> bool {
 /// last sync carries our own `m.room.member` join, in its state or timeline.
 pub fn room_list_changed(response: &SyncResponse, own_user_id: &str) -> bool {
     let rooms = &response.rooms;
-    if !rooms.invite.is_empty() || !rooms.leave.is_empty() || !rooms.knocked.is_empty() {
+    if !rooms.invited.is_empty() || !rooms.left.is_empty() || !rooms.knocked.is_empty() {
         return true;
     }
     if response.account_data.iter().any(raw_is_room_list_account_data) {
         return true;
     }
-    rooms.join.values().any(|update| {
-        update.state.iter().any(|raw| raw_is_room_list_event(raw, own_user_id))
+    rooms.joined.values().any(|update| {
+        state_events(&update.state).iter().any(|raw| raw_is_room_list_event(raw, own_user_id))
             || update
                 .timeline
                 .events
@@ -130,7 +139,7 @@ fn child_removal<T>(raw: &Raw<T>) -> Option<String> {
         #[serde(default)]
         content: serde_json::Value,
     }
-    let head = raw.deserialize_as::<Head>().ok()?;
+    let head = raw.deserialize_as_unchecked::<Head>().ok()?;
     if head.kind != "m.space.child" {
         return None;
     }
@@ -154,15 +163,15 @@ fn child_removal<T>(raw: &Raw<T>) -> Option<String> {
 /// These are what `spaces::persist_child_removals` writes back.
 pub fn removed_space_children(response: &SyncResponse) -> Vec<crate::matrix::spaces::ChildRemoval> {
     let mut out = Vec::new();
-    for (room_id, update) in &response.rooms.join {
-        for raw in &update.state {
+    for (room_id, update) in &response.rooms.joined {
+        for raw in state_events(&update.state) {
             if let Some(child) = child_removal(raw) {
                 out.push((room_id.clone(), child, raw.clone()));
             }
         }
         for ev in &update.timeline.events {
             if let Some(child) = child_removal(ev.raw()) {
-                out.push((room_id.clone(), child, ev.raw().clone().cast()));
+                out.push((room_id.clone(), child, ev.raw().clone().cast_unchecked()));
             }
         }
     }

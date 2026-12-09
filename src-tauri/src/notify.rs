@@ -198,7 +198,7 @@ pub async fn resolve_room_title(room: &matrix_sdk::Room) -> String {
     let computed = match room.cached_display_name() {
         Some(cached) => Some(cached.to_string()),
         // Not cached yet — a cold push is exactly when that happens.
-        None => room.compute_display_name().await.ok().map(|n| n.to_string()),
+        None => room.display_name().await.ok().map(|n| n.to_string()),
     };
     room_title(room.name(), computed, room.room_id().as_str())
 }
@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn push_eval_from_actions() {
         use matrix_sdk::ruma::push::{Action, Tweak};
-        let eval = PushEval::from_actions(&[Action::Notify, Action::SetTweak(Tweak::Highlight(true))]);
+        let eval = PushEval::from_actions(&[Action::Notify, Action::SetTweak(Tweak::Highlight(matrix_sdk::ruma::push::HighlightTweakValue::Yes))]);
         assert!(eval.notify);
         assert!(eval.highlight);
 
