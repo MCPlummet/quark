@@ -2211,7 +2211,7 @@ mod tests {
                 "kty": "oct",
                 "key_ops": ["encrypt", "decrypt"],
                 "alg": "A256CTR",
-                "k": "aWQpLKGYcHNhbXBsZWtleWZvcnRlc3Rpbmcxc-8",
+                "k": "cXVhcmstdGVzdC1rZXktb2YtMzItYnl0ZXMtbG9uZyE",
                 "ext": true
             },
             "iv": "bGlicmFyeQAAAAAAAAAAAA",

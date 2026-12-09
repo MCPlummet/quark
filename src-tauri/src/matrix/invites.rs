@@ -69,12 +69,14 @@ pub async fn get_invites(client: &Client) -> Result<Vec<InviteInfo>, String> {
             inviter_id,
             is_direct,
             is_space: room.is_space(),
-            // The stored value, which the stripped `m.room.encryption` sets —
-            // not `Room::latest_encryption_state`, which asks the server whenever a sync
-            // has not marked the encryption state known. Stripped state never
-            // does, and the server refuses a non-member's state read, so that
-            // was a failing request per invite on every refresh.
-            is_encrypted: room.encryption_state().is_encrypted(),
+            // The stored value, which the stripped `m.room.encryption` sets.
+            // Not `Room::latest_encryption_state`, which asks the server whenever
+            // a sync has not marked the encryption state known: stripped state
+            // never does, and the server refuses a non-member's state read, so
+            // that was a failing request per invite on every refresh. Not
+            // `encryption_state()` either, which reports `Unknown` for the same
+            // reason.
+            is_encrypted: room.encryption_settings().is_some(),
         });
     }
     // Stable order for the dialog: the server gives no invite timestamp in

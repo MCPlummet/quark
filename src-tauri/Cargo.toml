@@ -61,8 +61,12 @@ matrix-sdk-base = "0.20"
 jni = "0.21"
 
 # matrix-sdk and reqwest pick their TLS stack from features.
-# Desktop + iOS use native-tls (Security framework on Apple, OpenSSL on Linux);
-# Android can't cross-compile OpenSSL out of the box, so we use rustls there.
+# matrix-sdk 0.20 has a single TLS backend on every platform: rustls (aws-lc-rs),
+# through reqwest 0.13, verifying against the OS trust store via
+# rustls-platform-verifier. Our own direct reqwest (0.12: GIF search, UnifiedPush,
+# link previews) still uses native-tls on desktop and iOS (Security framework on
+# Apple, OpenSSL on Linux) and rustls on Android, which can't cross-compile
+# OpenSSL out of the box.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["e2e-encryption", "bundled-sqlite"] }
 reqwest = { version = "0.12", features = ["json"] }

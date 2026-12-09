@@ -1486,12 +1486,10 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 ### Core Protocol
 - [x] Login: OIDC (MAS) + legacy password + SSO
 - [x] Sync: classic v3 `/sync` — long-poll against a server-side filter, resumed from a persisted `since` cursor
-- [ ] Sliding Sync (MSC4186) — **not implemented.** matrix-sdk 0.9 does not compile in its sliding-sync support
-      (`experimental-sliding-sync` is not in its default features) and nothing in the backend uses it. Adopting it
-      needs the matrix-sdk 0.9 → 0.18 upgrade first, where sliding sync is no longer feature-gated at all. No issue
-      tracks that upgrade yet; #57 (iOS push Phase 4) only records that it should be *decided* before the NSE work
-      builds on the current API. The upgrade does not itself require sliding sync — 0.18 still exposes `sync`,
-      `sync_once` and `sync_with_callback`, so the v3 loop survives it and the two are separable pieces of work.
+- [ ] Sliding Sync (MSC4186) — **not implemented.** The backend is on matrix-sdk 0.20 (upgraded from 0.9 as the
+      first step of #57), where sliding sync is no longer feature-gated, but nothing uses it yet. The upgrade kept the
+      classic v3 loop (`sync`, `sync_once` and `sync_with_callback` are all still there), so adopting sliding sync is
+      separate work: it reshapes the sync loop, the persisted sync token, the push wake path and the room list.
 - [x] E2EE: Megolm via Vodozemac, cross-signing, key backup (SSSS)
 - [x] Device verification: SAS emoji (to-device; QR is not built — matrix-sdk's `qrcode` feature is off,
       so requests are accepted advertising `m.sas.v1` only)

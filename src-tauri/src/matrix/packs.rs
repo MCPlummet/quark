@@ -1417,9 +1417,12 @@ mod tests {
             let hs = TestHomeserver::new().await;
             let low = room("pk-low-power");
             let high = room("pk-high-power");
+            // Power levels are resolved against the room's creators since
+            // matrix-sdk 0.20, so a room without `m.room.create` has none.
+            let create = || state_event("m.room.create", "", ME, json!({ "room_version": "10" }));
             hs.sync(joined_rooms(&[
-                (&low, vec![own_join(), power_levels(0)]),
-                (&high, vec![own_join(), power_levels(50)]),
+                (&low, vec![create(), own_join(), power_levels(0)]),
+                (&high, vec![create(), own_join(), power_levels(50)]),
             ]))
             .await;
             mount_no_account_data(&hs).await;
