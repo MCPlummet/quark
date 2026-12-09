@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 pub mod apns;
+pub mod browsers;
 pub mod clipboard_files;
 pub mod commands;
 pub mod config;
@@ -375,6 +376,7 @@ pub fn run() {
             commands::select_push_distributor,
             // Shell
             commands::open_external_url,
+            commands::list_browsers,
         ])
         .setup(|app| {
             eprintln!("[quark] setup callback running...");

@@ -208,6 +208,16 @@ pub struct DebugConfig {
     pub devtools: bool,
 }
 
+/// How links open. See `crate::browsers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LinksConfig {
+    /// Browser command for opening links; empty means the system default.
+    /// The URL is appended, or replaces `%u` (e.g. `"firefox"`,
+    /// `open -a "Google Chrome"`). Ignored on iOS and Android.
+    #[serde(default)]
+    pub browser: String,
+}
+
 // ─── Root config ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -228,6 +238,8 @@ pub struct AppConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub updater: UpdaterConfig,
+    #[serde(default)]
+    pub links: LinksConfig,
     #[serde(default)]
     pub user_colors: super::user_colors::UserColorsConfig,
     #[serde(default)]
@@ -319,6 +331,7 @@ impl Default for AppConfig {
             home: HomeConfig::default(),
             cache: CacheConfig::default(),
             updater: UpdaterConfig::default(),
+            links: LinksConfig::default(),
             user_colors: super::user_colors::UserColorsConfig::default(),
             debug: DebugConfig::default(),
         }

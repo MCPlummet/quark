@@ -1,15 +1,16 @@
 // Settings → General tab.
 //
 // Confirm-redact, input (vim mode + Enter key), appearance, home, sync, read
-// receipts, help, security, and updates. Migrated from
+// receipts, typing, link browser, help, security, and updates. Migrated from
 // SettingsDialog._buildGeneralTab; behaviour is unchanged — the host now drives
 // it through SettingsTabContext (controls/close/dispatch) instead of `this`.
 
-import { getAppConfig, getDevtoolsSupport, setAppConfig } from "../../../ipc/app_config.js";
-import type { AppConfig, DevtoolsSupport } from "../../../ipc/app_config.js";
+import { getAppConfig, getDevtoolsSupport, listBrowsers, setAppConfig } from "../../../ipc/app_config.js";
+import type { AppConfig, BrowserChoice, DevtoolsSupport } from "../../../ipc/app_config.js";
 import { applyReadReceiptVisibility } from "../../../app/actions.js";
 import { AppState } from "../../../app/state.js";
 import { setUserColorToggles } from "../../../app/user_colors.js";
+import type { SettingsControls } from "../controls.js";
 import type { SettingsTab } from "../types.js";
 
 export const generalTab: SettingsTab = {
@@ -18,6 +19,11 @@ export const generalTab: SettingsTab = {
   async build(ctx) {
     const { content, controls } = ctx;
     const { section, loading } = controls.loadingSection(content);
+
+    // Mobile has no browser choice: the OS owns link handling there.
+    const browsers: Promise<BrowserChoice[]> = ctx.isMobile
+      ? Promise.resolve([])
+      : listBrowsers().catch(() => []);
 
     let cfg: AppConfig;
     try {
@@ -142,6 +148,10 @@ export const generalTab: SettingsTab = {
       (v) => { draft = { ...draft, general: { ...draft.general, send_typing_notifications: v } }; },
     ));
 
+    if (!ctx.isMobile) section.appendChild(linkSection(controls, await browsers, draft.links.browser, (browser) => {
+      draft = { ...draft, links: { ...draft.links, browser } };
+    }));
+
     // (Session verification / cross-signing and the prompt-to-verify toggle now
     // live in the Account tab.)
 
@@ -209,3 +219,59 @@ export const generalTab: SettingsTab = {
     content.appendChild(actions);
   },
 };
+
+/** Value of the browser select's "Custom command…" option. Can't collide with
+ *  a real command: no browser command starts with a NUL. */
+const CUSTOM_BROWSER = "\u0000custom";
+
+/**
+ * Settings → General → Link: which browser opens links. The select offers the
+ * system default, every browser `list_browsers` found, and a custom command,
+ * which reveals a text field. A stored command that matches no preset (typed
+ * by hand, or a browser since uninstalled) opens as custom so it isn't lost.
+ */
+export function linkSection(
+  controls: SettingsControls,
+  browsers: BrowserChoice[],
+  current: string,
+  onChange: (browser: string) => void,
+): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.appendChild(controls.sectionTitle("Link"));
+
+  const value = current.trim();
+  const isPreset = value === "" || browsers.some((b) => b.command === value);
+  let custom = isPreset ? "" : current;
+
+  const customRow = controls.textRow("Browser command", custom, "firefox --new-window", (v) => {
+    custom = v;
+    onChange(v);
+  });
+  const hint = document.createElement("div");
+  hint.className = "settings-dialog__hint";
+  hint.textContent = "The link is added to the end, or replaces %u wherever it appears.";
+  const showCustom = (on: boolean) => {
+    customRow.style.display = on ? "" : "none";
+    hint.style.display = on ? "" : "none";
+  };
+
+  wrap.appendChild(controls.selectRow(
+    "Open links in",
+    isPreset ? value : CUSTOM_BROWSER,
+    [
+      ["", "System default browser"],
+      ...browsers.map((b): [string, string] => [b.command, b.name]),
+      [CUSTOM_BROWSER, "Custom command…"],
+    ],
+    (v) => {
+      const isCustom = v === CUSTOM_BROWSER;
+      showCustom(isCustom);
+      onChange(isCustom ? custom : v);
+      if (isCustom) customRow.querySelector("input")?.focus();
+    },
+  ));
+  wrap.appendChild(customRow);
+  wrap.appendChild(hint);
+  showCustom(!isPreset);
+  return wrap;
+}

@@ -139,3 +139,15 @@ describe("applySetOptions — updater", () => {
     expect(out.updater).toEqual({ channel: "beta", auto_check: false });
   });
 });
+
+describe("applySetOptions — links", () => {
+  it("sets the browser command", () => {
+    const out = applySetOptions(DEFAULT_APP_CONFIG, [{ name: "browser", value: "open -a \"Google Chrome\"" }]);
+    expect(out.links.browser).toBe("open -a \"Google Chrome\"");
+  });
+
+  it("keeps the browser through an unrelated set", () => {
+    const cfg = { ...structuredClone(DEFAULT_APP_CONFIG), links: { browser: "firefox" } };
+    expect(applySetOptions(cfg, [{ name: "vim_mode", value: false }]).links.browser).toBe("firefox");
+  });
+});
