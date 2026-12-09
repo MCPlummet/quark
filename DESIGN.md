@@ -1418,7 +1418,7 @@ Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within t
 |-------|---------|
 | `format` | B / I / U / S / ‖ / ` — one toggle per markdown marker, shown only with a selection. A toggle renders lit when its marker is already applied and strips it on the next press; the `format-*` bindings (`Ctrl-b`/`i`/`u`, `Ctrl-Shift-x`) route through the same toggle. |
 | `clipboard` | Cut, Copy (greyed without a selection), Paste, Paste as plain text. **Paste** does what `Ctrl+V` does — files a file manager copied, then a clipboard image, each staged in the attachment tray, then text. **Paste as plain text** always inserts the text flavour, with markdown metacharacters escaped so it arrives literally. |
-| `selection` | Search web for "…" (system browser, DuckDuckGo), Copy as quote (`> `-prefixed, to the clipboard). Shown only with a selection. |
+| `selection` | Search web for "…" (your browser — see `[links]` — on DuckDuckGo), Copy as quote (`> `-prefixed, to the clipboard). Shown only with a selection. |
 | `insert` | Emoji…, GIF…, Attach file…, Mention… (types `@` and opens the member autocomplete). |
 | `draft` | Undo, Redo — the draft's own history ([Compose undo](#compose-undo)), the same as `Ctrl-z` / `Ctrl-Shift-z`; each is greyed when there is nothing to step to. Discard draft — clears the text, staged attachments and a pending reply; one Undo brings the text back. While a message is being edited the row reads **Cancel edit** and does what `Esc` does: the edit is dropped and the draft it set aside comes back, history and all. |
 
@@ -1426,13 +1426,16 @@ Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within t
 
 | Group | Entries |
 |-------|---------|
+| `link` | Open link (↗, the browser chosen in `[links] browser`), Copy link — shown only when the right-click landed on a link, and listed first because the link is the most specific thing under the pointer |
 | `respond` | Reply, React, Reply in thread |
 | `clipboard` | Copy message text, Copy as quote, Select text (mobile only) |
 | `selection` | Search web for "…", Copy selected text — shown only when text is highlighted **inside that message** |
 | `save` | Save to Photos (mobile only), Save as file — image messages only |
 | `event` | View raw event, Edit, Delete — Edit and Delete are greyed on someone else's message |
 
-A row in the thread panel opens the same message menu without Reply in thread, Edit and Select text: it is already a thread, threads take no edits, and Select text targets the timeline's DOM. Its selection rows work as in the timeline.
+A row in the thread panel opens the same message menu without Reply in thread, Edit and Select text: it is already a thread, threads take no edits, and Select text targets the timeline's DOM. Its selection and link rows work as in the timeline.
+
+The link rows are desktop only: a long press on a link is left to the platform's own link callout, so it never opens the message sheet.
 
 The room-list, space-strip, section and overflow menus use the same shell with a header and plain separators.
 
@@ -2472,6 +2475,18 @@ timeline_rooms = 30           # rooms kept in memory for instant re-open
 [updater]
 channel = "stable"            # stable | beta — which release channel to follow
 auto_check = true             # check for an update shortly after sync starts
+
+[links]
+browser = ""                  # command that opens links; "" = the system default.
+                              # The URL is appended, or replaces %u:
+                              #   browser = "firefox"
+                              #   browser = "open -a \"Google Chrome\""
+                              #   browser = "flatpak run org.mozilla.firefox %u"
+                              # Run directly, never through a shell; quotes group
+                              # words. Applies to http(s) links only — mailto: and
+                              # magnet: go to the OS handler. Ignored on iOS/Android.
+                              # Also: `:set browser=…` and Settings → General → Link,
+                              # which lists the browsers it finds installed.
 
 [user_colors]                 # see User colors
 name = true                   # color the sender's name

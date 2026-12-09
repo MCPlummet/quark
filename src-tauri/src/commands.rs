@@ -3691,7 +3691,8 @@ pub async fn test_notification(app_handle: AppHandle) -> Result<(), String> {
 
 // ─── Shell Commands ──────────────────────────────────────────────────────────
 
-/// Open an http(s) URL in the system browser.
+/// Open an http(s) URL in the browser `[links] browser` names, or the system
+/// default.
 ///
 /// Wraps `tauri-plugin-shell`'s `Shell::open` because the plugin's mobile JS
 /// surface (`plugin:shell|open`) is broken on iOS and Android: the Swift /
@@ -3700,7 +3701,11 @@ pub async fn test_notification(app_handle: AppHandle) -> Result<(), String> {
 /// `{ path, with }`, which fails to decode. Going through the Rust API
 /// serializes the URL as a raw string, which the mobile plugins accept.
 #[tauri::command]
-pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(), String> {
+pub async fn open_external_url(
+    app_handle: AppHandle,
+    config_state: State<'_, Mutex<AppConfig>>,
+    url: String,
+) -> Result<(), String> {
     use tauri_plugin_shell::ShellExt;
 
     // Only hand safe, web-style schemes to the OS opener. This is reachable from
@@ -3717,6 +3722,31 @@ pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(),
         return Err(format!("refusing to open URL with scheme '{scheme}'"));
     }
 
+    // `[links] browser` takes web links on desktop; `mailto:` and `magnet:`
+    // belong to whatever the OS has registered for them, not a browser. A
+    // browser that fails to start falls back to the default rather than
+    // swallowing the click.
+    if cfg!(desktop) && matches!(scheme.as_str(), "http" | "https") {
+        let browser = config_state
+            .lock()
+            .map_err(|_| "App config lock poisoned")?
+            .links
+            .browser
+            .clone();
+        if !browser.trim().is_empty() {
+            match crate::browsers::open_with(&browser, &url) {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!("{e}; opening the link with the system default"),
+            }
+        }
+    }
+
     #[allow(deprecated)]
     app_handle.shell().open(url, None).map_err(|e| e.to_string())
+}
+
+/// Browsers found on this machine, offered as presets for `[links] browser`.
+#[tauri::command]
+pub async fn list_browsers() -> Vec<crate::browsers::Browser> {
+    tauri::async_runtime::spawn_blocking(crate::browsers::detect).await.unwrap_or_default()
 }
