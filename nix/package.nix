@@ -94,9 +94,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     inherit (finalAttrs) pname version;
     # The fetcher only reads the manifest + lockfile + settings; narrowing its
     # src keeps unrelated source changes from re-running the (networked) fetch.
-    # pnpm-workspace.yaml is REQUIRED here: pnpm 10 reads onlyBuiltDependencies
-    # from it, and without it in the fileset the sandboxed install silently
-    # skips esbuild postinstall and vite/vitest get an unusable esbuild.
+    # pnpm-workspace.yaml is listed so the fetch runs under the repo's pnpm
+    # settings. Today it fetches the same store with or without the file. The
+    # copy the build depends on is the one in `src` above: the offline install
+    # reads onlyBuiltDependencies from it to run esbuild's postinstall.
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
