@@ -2,6 +2,7 @@
 
 import { createReactionBar, updateReactionBar, type ReactionGroup, type ReactionHoverDetail } from "./Reactions.js";
 import { attachLongPress } from "../app/long_press.js";
+import { externalLinkAt } from "../app/links.js";
 import { invoke } from "../ipc/invoke.js";
 import type { SearchResult } from "../ipc/types.js";
 import { appendCaption, buildFileAffordance, renderMessageText } from "./message_body.js";
@@ -1009,7 +1010,7 @@ export class Timeline {
    * inside that message, so the menu can offer selection-scoped rows.
    */
   private _onContextMenuCallback:
-    | ((eventId: string, x: number, y: number, selection: string) => void)
+    | ((eventId: string, x: number, y: number, selection: string, link?: string) => void)
     | null = null;
 
   // ── Read receipts ──────────────────────────────────────────────────────────
@@ -1245,6 +1246,7 @@ export class Timeline {
         e.preventDefault();
         this._onContextMenuCallback?.(
           msgEl.dataset.messageId, e.clientX, e.clientY, selectionWithin(msgEl),
+          externalLinkAt(e.target) ?? undefined,
         );
       }
     });
@@ -1363,9 +1365,10 @@ export class Timeline {
 
   /**
    * Register a callback fired when the user right-clicks (or long-presses) a
-   * message — passes (eventId, x, y, selection).
+   * message — passes (eventId, x, y, selection, link), `link` being the
+   * external URL right-clicked on, if any.
    */
-  onContextMenu(cb: (eventId: string, x: number, y: number, selection: string) => void): void {
+  onContextMenu(cb: (eventId: string, x: number, y: number, selection: string, link?: string) => void): void {
     this._onContextMenuCallback = cb;
   }
 
