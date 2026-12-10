@@ -18,8 +18,9 @@ use matrix_sdk::{
         serde::Raw,
         EventId, OwnedEventId, RoomId, TransactionId, UInt,
     },
-    Client,
+    Client, Room,
 };
+use futures_util::future::join_all;
 use matrix_sdk::ruma::events::relation::RelationType;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1658,6 +1659,11 @@ pub async fn get_event(
 
 /// Fetch all edit-revision events (m.replace relations) for a given event.
 /// Returns them sorted oldest-first.
+///
+/// In an encrypted room the revisions are themselves encrypted (only
+/// `m.relates_to` is cleartext), and a raw `/relations` request returns them
+/// as such, so each one is decrypted before conversion — otherwise every
+/// revision showed as "unable to decrypt" (#186).
 pub async fn get_message_revisions(
     client: &Client,
     room_id: &str,
@@ -1667,24 +1673,45 @@ pub async fn get_message_revisions(
 
     let room_id = RoomId::parse(room_id).map_err(|e| format!("Invalid room ID: {e}"))?;
     let event_id = EventId::parse(event_id).map_err(|e| format!("Invalid event ID: {e}"))?;
+    let room = client
+        .get_room(&room_id)
+        .ok_or_else(|| format!("Room {} not found", room_id))?;
 
-    let request = Request::new(room_id.into(), event_id.into(), RelationType::Replacement);
+    let request = Request::new(room_id, event_id, RelationType::Replacement);
     let response = client
         .send(request, None)
         .await
         .map_err(|e| format!("Failed to fetch revisions: {e}"))?;
 
-    let mut revisions: Vec<TimelineEvent> = Vec::new();
-    for raw_ev in response.chunk {
-        if let Ok(deserialized) = raw_ev.deserialize_as::<AnySyncTimelineEvent>() {
-            if let Some(te) = convert_sync_timeline_event(deserialized) {
-                revisions.push(te);
-            }
+    let raws = join_all(response.chunk.into_iter().map(|ev| decrypted(&room, ev.cast()))).await;
+    Ok(assemble_revisions(raws))
+}
+
+/// The edit history as the dialog shows it: every revision that converts to a
+/// message (a still-encrypted one as the "unable to decrypt" row), oldest
+/// first.
+fn assemble_revisions(raws: Vec<Raw<AnySyncTimelineEvent>>) -> Vec<TimelineEvent> {
+    let mut revisions: Vec<TimelineEvent> =
+        raws.iter().filter_map(convert_raw_message_like).collect();
+    revisions.sort_by_key(|e| e.timestamp);
+    revisions
+}
+
+/// The event as its sender wrote it, when we hold the key; otherwise the
+/// encrypted event, which converts to an "unable to decrypt" row.
+pub(crate) async fn decrypted(
+    room: &Room,
+    event: Raw<AnySyncTimelineEvent>,
+) -> Raw<AnySyncTimelineEvent> {
+    if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(
+        SyncMessageLikeEvent::Original(_),
+    ))) = event.deserialize()
+    {
+        if let Ok(ev) = room.decrypt_event(event.cast_ref()).await {
+            return ev.raw().clone();
         }
     }
-
-    revisions.sort_by_key(|e| e.timestamp);
-    Ok(revisions)
+    event
 }
 
 /// Redact (delete) a message.
@@ -2708,6 +2735,55 @@ mod tests {
             }
         }))
         .expect("deserialize encrypted event")
+    }
+
+    // ── Edit history (#186) ───────────────────────────────────────────────────
+
+    fn revision_raw(json: serde_json::Value) -> Raw<AnySyncTimelineEvent> {
+        Raw::new(&json).expect("serialize revision").cast()
+    }
+
+    #[test]
+    fn edit_history_shows_decrypted_revisions_and_keeps_undecryptable_ones() {
+        let replaces = serde_json::json!({ "rel_type": "m.replace", "event_id": "$orig:example.com" });
+        // What `decrypted` hands back for a revision we hold the key for: the
+        // plaintext event, whose m.new_content is the revision's text.
+        let readable = revision_raw(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$edit2:example.com",
+            "sender": "@alice:example.com",
+            "origin_server_ts": 1_700_000_002_000i64,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* second",
+                "m.new_content": { "msgtype": "m.text", "body": "second" },
+                "m.relates_to": replaces,
+            }
+        }));
+        // …and for one we don't: the encrypted event, unchanged.
+        let unreadable = revision_raw(serde_json::json!({
+            "type": "m.room.encrypted",
+            "event_id": "$edit1:example.com",
+            "sender": "@alice:example.com",
+            "origin_server_ts": 1_700_000_001_000i64,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "AwgAEnAC",
+                "sender_key": "sender_key",
+                "device_id": "DEVICE",
+                "session_id": "session",
+                "m.relates_to": replaces,
+            }
+        }));
+
+        // `/relations` returns newest first; the dialog lists oldest first.
+        let revisions = assemble_revisions(vec![readable, unreadable]);
+
+        let ids: Vec<&str> = revisions.iter().map(|r| r.event_id.as_str()).collect();
+        assert_eq!(ids, ["$edit1:example.com", "$edit2:example.com"]);
+        assert_eq!(revisions[0].msg_type, "m.room.encrypted");
+        assert_eq!(revisions[1].msg_type, "m.text");
+        assert_eq!(revisions[1].body, "second");
     }
 
     #[test]
