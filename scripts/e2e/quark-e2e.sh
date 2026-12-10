@@ -68,7 +68,8 @@ cmd_up() {
     # The checkout goes in read-only; `sync` copies it to the work volume, so
     # nothing the build writes (node_modules, target/, gen/schemas) lands on
     # the host. noVNC is published on loopback only.
-    container run -d --name "$NAME" -c "$CPUS" -m "$MEMORY" \
+    # --init: a real PID 1 reaps the WebKit processes each app launch leaves.
+    container run -d --init --progress none --name "$NAME" -c "$CPUS" -m "$MEMORY" \
       --mount "type=bind,source=$SRC,target=/host,readonly" \
       -v "$VOL_WORK:/work" -v "$VOL_HOME:/home/quark" \
       -p 127.0.0.1:6080:6080 \
@@ -98,7 +99,9 @@ cmd_sync() {
 
 cmd_build() {
   cmd_sync
-  cx bash -c 'cd /work/src && pnpm install --frozen-lockfile && pnpm tauri build --debug --no-bundle'
+  # CI=true: pnpm never stops to ask (e.g. before replacing a node_modules
+  # another pnpm version laid out); nothing here has a terminal to answer it.
+  cx bash -c 'cd /work/src && CI=true pnpm install --frozen-lockfile && pnpm tauri build --debug --no-bundle'
 }
 
 cmd_wd() { require_running; cx node /opt/e2e/wd.mjs "$@"; }
