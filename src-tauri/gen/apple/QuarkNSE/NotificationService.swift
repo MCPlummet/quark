@@ -20,13 +20,13 @@ final class NotificationService: UNNotificationServiceExtension {
     ) {
         // A counts push says the user read something elsewhere. It's handled
         // before anything else and is never shown, so every path through it,
-        // the timeout included, hands back the empty content.
+        // the timeout included, hands back the same silent content.
         if let totalUnread = CountsPush.totalUnread(of: request.content) {
-            let silent = UNNotificationContent()
+            let silent = CountsPush.silentContent(badge: totalUnread)
             let delivery = Delivery(handler: contentHandler, fallback: silent)
             self.delivery = delivery
             Task {
-                await CountsPush.clearRead(totalUnread: totalUnread, shared: SharedState.load())
+                await CountsPush.clearRead(shared: SharedState.load())
                 delivery.send(silent)
             }
             return
@@ -123,8 +123,8 @@ private final class Delivery {
 
 // ─── Read elsewhere: counts pushes (#58) ─────────────────────────────────────
 
-/// Clears pushed notifications for rooms the user has read on another device,
-/// while this one sits locked and nothing of the app's is running.
+/// Clears notifications the user has read on another device, while this one
+/// sits locked and nothing of the app's is running.
 ///
 /// Synapse sends a counts-only push when a read receipt changes the badge.
 /// Vanilla Sygnal forwards that as `{"aps": {"badge": N}}`, a badge-only push
@@ -132,20 +132,23 @@ private final class Delivery {
 /// sends it as a `mutable-content` alert carrying `unread_count` and no
 /// `event_id`, which wakes this extension.
 ///
-/// That push names **no room**. Synapse's `_send_badge` sends
+/// That push names **no room**: Synapse's `_send_badge` sends
 /// `{"id": "", "type": null, "counts": {"unread": N}}`, and N is the total for
-/// the whole account. So:
+/// the whole account. So it only says that something was read somewhere, and
+/// the homeserver is asked which notifications on screen that was, event by
+/// event (`SharedState.readEvents`). Only those are removed. The count is not
+/// trusted to stand in for that, even at zero: Synapse computes it in the
+/// background and sends it unordered against event pushes, so a zero retried
+/// late can land after a newer message was shown.
 ///
-/// - **Total zero**: everything is read, so every room's notifications go,
-///   with no network and no credentials.
-/// - **Total above zero**: one filtered `/sync`, limited to the rooms that
-///   still have notifications on screen, reads each room's own count, and the
-///   rooms at zero are cleared.
-///
-/// The content handed back is empty, and iOS doesn't display a notification
-/// with empty content. Apple doesn't document that behaviour; Signal relies on
-/// the same thing. Re-test it on every major iOS release. If it ever changes,
-/// each read on another device will show a blank notification.
+/// The content handed back has no title, body or sound, and carries the count
+/// as the badge, since this push replaced the badge-only one that used to set
+/// it. iOS displays nothing for it **only** if the extension holds the
+/// `com.apple.developer.usernotifications.filtering` entitlement, which Apple
+/// grants on request, and the push was sent with `apns-push-type: alert`.
+/// Without the entitlement iOS shows the push's own placeholder alert for every
+/// read on another device. Quark does not hold it yet, so the gateway option
+/// must stay off until it does (see contrib/sygnal/README.md).
 private enum CountsPush {
     /// The account-wide unread count, if this is a counts push, or nil for an
     /// event push. An event push always carries `event_id` (Sygnal only takes
@@ -157,39 +160,67 @@ private enum CountsPush {
         return (info["unread_count"] as? NSNumber)?.intValue
     }
 
-    static func clearRead(totalUnread: Int, shared: SharedState?) async {
+    /// What every path through a counts push hands back. Built once and never
+    /// written to again, so it is safe to deliver from the timeout as well.
+    static func silentContent(badge: Int) -> UNNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.badge = NSNumber(value: max(badge, 0))
+        return content
+    }
+
+    static func clearRead(shared: SharedState?) async {
         let center = UNUserNotificationCenter.current()
         let delivered = await center.deliveredNotifications()
 
-        // Only room notifications. Anything else the app posted locally is not
-        // what a read receipt speaks for.
-        var byRoom: [String: [String]] = [:]
-        for notification in delivered {
-            let room = notification.request.content.threadIdentifier
-            guard room.hasPrefix("!") else { continue }
-            byRoom[room, default: []].append(notification.request.identifier)
-        }
-        guard !byRoom.isEmpty else { return }
+        // Only room messages whose event can be told. Anything else the app
+        // posted locally is not what a read receipt speaks for, and a
+        // notification whose event is unknown cannot be checked.
+        let onScreen = delivered.compactMap(OnScreen.init)
+        guard !onScreen.isEmpty else { return }
 
-        let readRooms: Set<String>
-        if totalUnread <= 0 {
-            readRooms = Set(byRoom.keys)
-        } else {
-            // No credentials (logged out, or a device not yet unlocked since
-            // boot) or a failed request means nothing gets cleared. Leaving a
-            // stale notification up is better than removing one the user has
-            // not seen.
-            guard
-                let shared,
-                let counts = try? await shared.notificationCounts(rooms: Array(byRoom.keys))
-            else { return }
-            readRooms = Set(counts.filter { $0.value == 0 }.keys)
-        }
+        // No credentials (logged out, or a device not yet unlocked since boot)
+        // or a failed request means nothing gets cleared. Leaving a stale
+        // notification up is better than removing one the user has not seen.
+        guard
+            let shared,
+            let read = await shared.readEvents(among: onScreen)
+        else { return }
 
-        let ids = readRooms.flatMap { byRoom[$0] ?? [] }
+        let ids = onScreen.filter { read.contains($0.key) }.map(\.identifier)
         if !ids.isEmpty {
             center.removeDeliveredNotifications(withIdentifiers: ids)
         }
+    }
+}
+
+/// One event in one room: what a notification on screen shows, and what the
+/// homeserver reports read. Matched on both, so a notification only ever goes
+/// on the server's word about that very event.
+private struct EventKey: Hashable {
+    let roomId: String
+    let eventId: String
+}
+
+/// A room message on screen, and the event behind it.
+private struct OnScreen {
+    let identifier: String
+    let key: EventKey
+
+    /// The room is the thread identifier on every path. The event id is where
+    /// the notification came from: a pushed one keeps the push's `event_id` in
+    /// `userInfo`, and one the app posted itself carries it in the notification
+    /// plugin's `__EXTRA__`.
+    init?(_ notification: UNNotification) {
+        let content = notification.request.content
+        let room = content.threadIdentifier
+        let extra = content.userInfo["__EXTRA__"] as? [String: Any]
+        guard
+            room.hasPrefix("!"),
+            let eventId = (content.userInfo["event_id"] as? String) ?? (extra?["event_id"] as? String),
+            !eventId.isEmpty
+        else { return nil }
+        identifier = notification.request.identifier
+        key = EventKey(roomId: room, eventId: eventId)
     }
 }
 
@@ -241,6 +272,35 @@ private struct SharedState {
             showBody: display?.show_body ?? true,
             showSender: display?.show_sender ?? true
         )
+    }
+}
+
+/// One page of `GET /notifications`. An entry without a room or event id is
+/// skipped; one without `read` counts as unread, which can only keep a
+/// notification up.
+private struct NotificationsPage {
+    struct Entry {
+        let key: EventKey
+        let read: Bool
+    }
+
+    let entries: [Entry]
+    let next: String?
+
+    init?(_ data: Data) {
+        guard
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let list = root["notifications"] as? [[String: Any]]
+        else { return nil }
+        entries = list.compactMap { item in
+            guard
+                let roomId = item["room_id"] as? String,
+                let event = item["event"] as? [String: Any],
+                let eventId = event["event_id"] as? String
+            else { return nil }
+            return Entry(key: EventKey(roomId: roomId, eventId: eventId), read: item["read"] as? Bool ?? false)
+        }
+        next = (root["next_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -302,62 +362,59 @@ extension SharedState {
         return Self.parse(data)
     }
 
-    /// Each room's own notification count, for just the rooms named.
+    /// The events among `onScreen` the user has read, or nil if the
+    /// homeserver couldn't be asked.
     ///
-    /// It's an initial `/sync` reduced to almost nothing. The room filter keeps
-    /// it to the rooms still on screen, and everything but the counts is
-    /// filtered out: no state, ephemeral events, account data or presence, and
-    /// a one-event timeline. (A zero limit is not accepted by every server.)
-    /// `set_presence=offline` matters: without it, a locked phone in a pocket
-    /// would mark the user online every time they read something elsewhere.
+    /// `GET /notifications` lists the notifications the homeserver generated
+    /// for this user, newest first, each with `read`: whether the user's read
+    /// receipt in that room has passed the event. It is paged 100 at a time
+    /// until every event on screen has turned up, up to 300; one older than
+    /// that is left up rather than chased. If a later page fails, what the
+    /// earlier ones said still stands — each answer is about one event.
     ///
-    /// A room that is missing from `join` (left, or the server dropped it) is
-    /// absent from the result, so it is not cleared.
-    func notificationCounts(rooms: [String]) async throws -> [String: Int]? {
-        let none: [String: Any] = ["types": [String]()]
-        let filter: [String: Any] = [
-            "presence": none,
-            "account_data": none,
-            "room": [
-                "rooms": rooms,
-                "timeline": ["limit": 1],
-                "state": ["types": [String](), "lazy_load_members": true],
-                "ephemeral": none,
-                "account_data": none,
-            ] as [String: Any],
-        ]
-        guard
-            let filterData = try? JSONSerialization.data(withJSONObject: filter),
-            let filterJSON = String(data: filterData, encoding: .utf8),
-            let encoded = filterJSON.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-            let url = URL(string: "\(base)/_matrix/client/v3/sync?timeout=0&set_presence=offline&filter=\(encoded)")
-        else { return nil }
+    /// Not a filtered `/sync` of the rooms on screen, which is what this used:
+    /// - It answers per event. In an encrypted room set to mentions-only the
+    ///   server cannot see a mention, so the room's count stays zero while the
+    ///   app, which decrypts, shows the mention. That event is not in this list
+    ///   at all, so it stays up.
+    /// - Synapse caches `/sync` responses for two minutes, keyed on the
+    ///   request, and this request repeats exactly. This endpoint is not
+    ///   cached.
+    /// - An initial `/sync` works through every joined room however tightly it
+    ///   is filtered; this is an indexed read of the user's push actions.
+    func readEvents(among onScreen: [OnScreen]) async -> Set<EventKey>? {
+        let wanted = Set(onScreen.map(\.key))
+        var seen = Set<EventKey>()
+        var read = Set<EventKey>()
+        var from: String?
+        for pageIndex in 0..<3 {
+            var path = "\(base)/_matrix/client/v3/notifications?limit=100"
+            if let from {
+                path += "&from=\(from.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? from)"
+            }
+            guard let url = URL(string: path) else { return nil }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            // Three of these still fit inside the extension's ~30 s.
+            request.timeoutInterval = 8
 
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 20
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return Self.parseCounts(data)
-    }
-
-    private static func parseCounts(_ data: Data) -> [String: Int]? {
-        guard
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let rooms = root["rooms"] as? [String: Any]
-        else { return nil }
-        let joined = rooms["join"] as? [String: Any] ?? [:]
-        var counts: [String: Int] = [:]
-        for (roomId, value) in joined {
             guard
-                let room = value as? [String: Any],
-                let unread = room["unread_notifications"] as? [String: Any],
-                let count = (unread["notification_count"] as? NSNumber)?.intValue
-            else { continue }
-            counts[roomId] = count
+                let (data, response) = try? await URLSession.shared.data(for: request),
+                (response as? HTTPURLResponse)?.statusCode == 200,
+                let page = NotificationsPage(data)
+            else {
+                return pageIndex == 0 ? nil : read
+            }
+            for entry in page.entries {
+                seen.insert(entry.key)
+                if entry.read {
+                    read.insert(entry.key)
+                }
+            }
+            guard let next = page.next, !page.entries.isEmpty, !wanted.isSubset(of: seen) else { break }
+            from = next
         }
-        return counts
+        return read
     }
 
     private var base: String {

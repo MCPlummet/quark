@@ -421,10 +421,11 @@ overwhelmed its own homeserver with:
   when there is nothing to salvage, because "empty because it timed out" and
   "empty because nothing was worth showing" are different bug reports.
 
-**A wake can also subtract.** A counts-only push carries no event but does carry
-a room id, and it is what a homeserver sends when the room was read on another
-device. That is answered with a dismissal — `WakeOutcome.dismiss`, honoured by
-`PushNotifier.cancelRoom` — without a client, a lease or a byte of network. The
+**A wake can also subtract.** A counts-only push carries no event, and it is
+what a homeserver sends when something was read on another device. When it
+names a room, that is answered with a dismissal — `WakeOutcome.dismiss`,
+honoured by `PushNotifier.cancelRoom` — without a client, a lease or a byte of
+network. The
 alternative is notifications the user already dealt with elsewhere sitting in
 the shade until they next open the app.
 
@@ -550,29 +551,58 @@ wake the extension, and Quark does the same with a Sygnal patch,
 `contrib/sygnal/counts-push-as-alert.patch`. It adds a per-app
 `counts_push_as_alert: true` option. With it, the counts-only push Synapse sends
 when a read receipt moves the badge goes out as a `mutable-content` alert
-carrying `unread_count`, with no badge and no sound. Without it, Sygnal sends
+carrying `unread_count` and the badge, with no sound. Without it, Sygnal sends
 `{"aps": {"badge": N}}`, which runs no code. Apps that don't opt in are
 unaffected, and so are pushers that aren't `event_id_only`.
 
 That push **names no room**. Synapse's `_send_badge` body is
 `{"id": "", "type": null, "counts": {"unread": N}}`, and N is the account-wide
-total. (The Android dismiss path in `push_wake.rs`, which expects a room id, is
-therefore inert on Synapse.) The extension (`CountsPush`) treats a push with
-`unread_count` and no `event_id` as a counts push:
+total, so it says only that something was read somewhere. The extension
+(`CountsPush`) treats a push with `unread_count` and no `event_id` as a counts
+push and checks it with the homeserver, event by event:
 
-- **Total zero**: it removes every delivered notification whose
-  `threadIdentifier` is a room id. No network or credentials are needed.
-- **Total above zero**: it runs one `/sync` (`timeout=0`,
-  `set_presence=offline`, filtered to the rooms that still have notifications
-  on screen, everything but a one-event timeline stripped out) and removes the
-  rooms whose `notification_count` is 0. If there are no credentials or the
-  request fails, nothing is cleared.
+- It lists the delivered notifications whose `threadIdentifier` is a room id
+  and whose event it can tell: `event_id` in `userInfo` for a pushed one, in
+  the notification plugin's `__EXTRA__` for one the app posted.
+- It asks `GET /notifications` for the notifications the homeserver generated,
+  newest first, each with `read`: whether the user's read receipt in that room
+  has passed the event. It pages 100 at a time until every event on screen has
+  turned up, up to 300.
+- It removes the notifications whose event is listed as read. Everything else
+  stays: an event older than the pages read, no credentials, or a failed
+  request.
+- The count is not trusted, even at zero. Synapse computes it in the background
+  and sends it unordered against event pushes, and a failed push is retried, so
+  a zero can land after a newer message was shown.
 
-Either way it hands back empty `UNNotificationContent`, which iOS declines to
-display. Apple doesn't document that suppression. Re-test it on each major iOS
-release, because if it stops working, every read on another device will show a
-blank notification. Until the gateway runs the patch, no push of this shape
-arrives and the path stays dormant.
+Why `/notifications` and not a filtered `/sync` of the rooms on screen:
+
+- **It answers per event.** In an encrypted room set to mentions-only, the
+  server cannot see a mention, so the room's count is zero while the app,
+  which decrypts, shows it. That event is not in `/notifications` at all, so it
+  stays up.
+- **It isn't cached.** Synapse caches `/sync` responses for two minutes, keyed
+  on the request, and the request repeats exactly.
+- **It's cheap.** An initial `/sync` does work for every joined room however
+  tightly it is filtered; this is an indexed read of the user's push actions.
+
+One known gap: Synapse decides `read` against one read receipt per room and
+does not tell threads apart. If the user has read a thread past a main-timeline
+message without reading that message, Synapse can report the message as read,
+and it goes. Reading a thread usually means the room was open, so this is rare.
+
+What it hands back has no title, body or sound, and carries the count as the
+badge: this push replaced the badge-only one, which is the only thing that set
+the app's badge. iOS displays nothing for it **only** if the extension holds
+the `com.apple.developer.usernotifications.filtering` entitlement, which Apple
+grants on request, and the push is sent with `apns-push-type: alert`. Signal
+and Element X hold it. Quark does not yet, and without it iOS shows the push's
+own "Notification" placeholder for every read on another device. So the path
+stays dormant until three things are true: the entitlement is granted and in
+`QuarkNSE.entitlements`, every iOS install is on 0.25.0 or later (an older
+extension shows this push as a stray notification that never clears), and the
+gateway runs the patch with the option and `push_type: alert` set (see
+`contrib/sygnal/README.md`).
 
 **Taps route through Android's pipeline.** tauri-plugin-notification owns the
 `UNUserNotificationCenter` delegate, and its `didReceive` deliberately ignores
