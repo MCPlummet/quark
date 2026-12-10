@@ -37,6 +37,11 @@ Run a single test file: `pnpm test src/ui/Input.test.ts`
 
 Rust backend: `cargo build` / `cargo test` from `src-tauri/`.
 
+**Linux e2e container** (`scripts/e2e/`, Apple `container`): the real debug
+build on a virtual display behind `tauri-driver`, so an agent can drive and
+screenshot the full app (`quark-e2e.sh up` / `build` / `wd start`). See
+`scripts/e2e/README.md` and the run-app skill. The user signs in through noVNC.
+
 **Android** needs a second dev shell — the SDK is a ~2 GB unfree download the
 desktop shell has no use for:
 

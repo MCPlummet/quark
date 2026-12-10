@@ -19,12 +19,18 @@ frontend-only mock build) so a change can be driven by hand.
 > it isn't a real failure. Quick check: `command -v cargo` → bare works; otherwise fall
 > back to nix if `command -v nix` and a `flake.nix` are present.
 
-## Two ways to run — pick by what you changed
+## Three ways to run — pick by what you changed and who drives
 
 | Goal | Command | Backend | Speed |
 |------|---------|---------|-------|
-| Exercise Rust / IPC / Matrix logic (search, cache, crypto, timeline) | `pnpm tauri dev` | **real** matrix-sdk, real session | Rust compile: ~30s incremental, several min cold |
+| Exercise Rust / IPC / Matrix logic (search, cache, crypto, timeline), user drives | `pnpm tauri dev` | **real** matrix-sdk, real session | Rust compile: ~30s incremental, several min cold |
+| Same, but **you** drive and observe it (keys, clicks, JS, screenshots) | `scripts/e2e/quark-e2e.sh` (Linux container) | **real** matrix-sdk, the container's own session | as above, inside the container |
 | Exercise frontend-only UI (DOM, vim, theming) | `pnpm dev` | **mock** IPC (`src/ipc/mock.ts`), Vite on port 1450 | instant |
+
+A `pnpm tauri dev` window can't be driven by an agent: Tauri's IPC exists only
+inside the webview it creates, so opening the dev server in a browser falls back
+to mock IPC, and on macOS there is no WebDriver for WKWebView. The container runs
+the same app on Linux under `tauri-driver` — see **Driving it yourself** below.
 
 The mock path returns canned data, so it **cannot** verify a backend fix (e.g. the
 search `until_ts` filter lives in Rust — mock search won't hit it). For anything
@@ -88,3 +94,25 @@ missing-library link error, or the process exiting before `main window acquired`
   frontend on `src/` changes — leave it running while iterating.
 - This skill only launches; for the automated test suite use `cargo test` and `pnpm test`
   (subject to the same bare-vs-nix caveat above).
+
+## Driving it yourself (Linux container)
+
+`scripts/e2e/` (README there) runs the real debug build in a Debian container
+under Apple's `container`, on a virtual display, behind `tauri-driver`:
+
+```bash
+scripts/e2e/quark-e2e.sh up                 # image must exist: `quark-e2e.sh image`
+scripts/e2e/quark-e2e.sh build              # sync the checkout in, tauri build --debug
+scripts/e2e/quark-e2e.sh wd start           # launches the app
+scripts/e2e/quark-e2e.sh wd keys '{Esc}gg'  # input to the focused element
+scripts/e2e/quark-e2e.sh wd js "return await window.__TAURI_INTERNALS__.invoke('get_rooms')"
+scripts/e2e/quark-e2e.sh shot <file.png>    # then Read the PNG to see the window
+scripts/e2e/quark-e2e.sh logs               # the app's stdout/stderr
+```
+
+`QUARK_E2E_SRC=<checkout>` (set at `up`) tests another worktree. Signing in is
+the user's job: if the app is on its login screen, ask them to sign in a test
+account through noVNC (http://localhost:6080/vnc.html?autoconnect=1&resize=remote)
+rather than typing credentials yourself. The session then persists in the
+container's own keyring. It never touches the host's Keychain or data.
+

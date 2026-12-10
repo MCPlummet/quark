@@ -1,0 +1,8 @@
+#!/bin/bash
+# The "application" WebDriver sessions launch: the debug build, with its
+# output appended to a log `quark-e2e.sh logs` can follow. tauri-driver's own
+# environment (TAURI_AUTOMATION, the inspector port) passes straight through.
+set -euo pipefail
+mkdir -p "$E2E_LOGS"
+printf '\n===== %s quark-app %s\n' "$(date -Is)" "$QUARK_BIN" >>"$E2E_LOGS/app.log"
+exec "$QUARK_BIN" "$@" >>"$E2E_LOGS/app.log" 2>&1
