@@ -63,10 +63,12 @@ jni = "0.21"
 # matrix-sdk and reqwest pick their TLS stack from features.
 # matrix-sdk 0.20 has a single TLS backend on every platform: rustls (aws-lc-rs),
 # through reqwest 0.13, verifying against the OS trust store via
-# rustls-platform-verifier. Our own direct reqwest (0.12: GIF search, UnifiedPush,
-# link previews) still uses native-tls on desktop and iOS (Security framework on
-# Apple, OpenSSL on Linux) and rustls on Android, which can't cross-compile
-# OpenSSL out of the box.
+# rustls-platform-verifier — except on Android, where `matrix::client` swaps the
+# OS store for the bundled Mozilla roots below (see `with_bundled_roots`). Our
+# own direct reqwest (0.12: GIF search, UnifiedPush, link previews) still uses
+# native-tls on desktop and iOS (Security framework on Apple, OpenSSL on Linux)
+# and rustls with webpki-roots on Android, which can't cross-compile OpenSSL out
+# of the box.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 matrix-sdk = { version = "0.20", features = ["e2e-encryption", "bundled-sqlite"] }
 reqwest = { version = "0.12", features = ["json"] }
@@ -130,6 +132,10 @@ core-foundation-sys = "0.8"
 [target.'cfg(target_os = "android")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Mozilla's root store as DER certificates, which matrix-sdk's HTTP client
+# trusts on Android in place of rustls-platform-verifier (`matrix::client::
+# with_bundled_roots`). Already in the lock as a rustls-platform-verifier dep.
+webpki-root-certs = "1"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -145,6 +151,8 @@ path = "src/main.rs"
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
+# The Android root store is built and tested on the host too (see above).
+webpki-root-certs = "1"
 
 [features]
 default = ["custom-protocol"]

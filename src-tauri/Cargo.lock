@@ -4896,6 +4896,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-root-certs",
  "wiremock",
  "wl-clipboard-rs",
  "x11-clipboard",

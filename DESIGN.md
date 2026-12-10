@@ -56,6 +56,7 @@ The backend handles all Matrix protocol interaction and exposes commands to the 
 - Custom emoji/sticker pack resolution (MSC2545)
 - Theme file loading and validation
 - Local encrypted database — matrix-sdk SQLite store opened with a keyring-held passphrase; store key + session in the OS keyring (`secrets.rs`)
+- HTTPS to the homeserver — matrix-sdk's HTTP client (reqwest 0.13 on rustls) verifies certificates against the OS trust store through rustls-platform-verifier on desktop and iOS. **Android is the exception:** there it trusts Mozilla's root store bundled into the binary (`webpki-root-certs`, `matrix::client::with_bundled_roots`) and nothing else, as matrix-sdk 0.9 did, so a homeserver whose chain ends at a user- or MDM-installed CA is unreachable from Android. The platform verifier works over JNI on Android and panics on its first handshake unless `rustls_platform_verifier::android::init_*` has run with the app's context and the `rustls-platform-verifier-android` AAR's classes are in the APK; Quark has neither, so moving Android onto it means adding both. Every `Client` starts from `matrix::client::client_builder` (the app's, the push wake's, the tests'), so none can miss a setting
 
 ### Frontend (TypeScript)
 

@@ -73,7 +73,7 @@ pub async fn build_client(
         .parse::<url::Url>()
         .map_err(|e| format!("Invalid homeserver URL: {e}"))?;
 
-    let client = Client::builder()
+    let client = client_builder()
         .homeserver_url(homeserver)
         .sqlite_store(&data_dir, Some(store_key))
         .build()
@@ -81,6 +81,60 @@ pub async fn build_client(
         .map_err(|e| format!("Failed to build Matrix client: {e}"))?;
 
     Ok(client)
+}
+
+/// `Client::builder()` with the settings every Quark client shares, whatever
+/// its store or homeserver. Every `Client` the app builds starts here: the
+/// app's own and the push wake's (`push_wake::background_client`) both through
+/// [`build_client`], and the test harness (`test_support`) directly, so tests
+/// run against the same configuration the app does.
+pub(crate) fn client_builder() -> matrix_sdk::ClientBuilder {
+    let builder = Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = with_bundled_roots(builder);
+    builder
+}
+
+/// Trust Mozilla's root store, compiled into the binary, instead of the OS's.
+///
+/// Android only (compiled on the host for its tests). matrix-sdk 0.20's reqwest
+/// 0.13 verifies certificates through rustls-platform-verifier, which on Android
+/// asks the system's `X509TrustManager` over JNI. That needs
+/// `rustls_platform_verifier::android::init_*` to have run, and the
+/// `rustls-platform-verifier-android` AAR's Kotlin classes on the classpath;
+/// Quark has neither, so the verifier's first handshake panics ("Expect
+/// rustls-platform-verifier to be initialized"). Disabling the built-in roots
+/// puts reqwest on its `tls_certs_only` path, a plain webpki verifier over
+/// exactly the certificates given here, which never touches the platform
+/// verifier. These are the roots matrix-sdk 0.9's reqwest 0.12 (`rustls-tls`,
+/// i.e. webpki-roots) trusted on Android, so its behaviour carries over.
+///
+/// The certificates alone, with the built-ins left on, don't work: reqwest 0.13
+/// then hands them to the platform verifier as extra roots, which it can't do
+/// on Android, and the client fails to build ("rustls-platform-verifier could
+/// not load extra certs").
+#[cfg(any(target_os = "android", test))]
+fn with_bundled_roots(builder: matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder {
+    builder
+        .disable_built_in_root_certificates()
+        .add_root_certificates(bundled_root_certificates())
+}
+
+/// The Mozilla root store (`webpki-root-certs`) as reqwest certificates.
+#[cfg(any(target_os = "android", test))]
+fn bundled_root_certificates() -> Vec<matrix_sdk::reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| match matrix_sdk::reqwest::Certificate::from_der(der) {
+            Ok(cert) => Some(cert),
+            // Unreachable with reqwest's rustls backend, which only copies the
+            // bytes here; a skipped root is still better than no client.
+            Err(e) => {
+                warn!("Skipping a bundled root certificate: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Human-readable device name reported to the homeserver at login, so this
@@ -591,6 +645,26 @@ fn spawn_sync_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bundled_roots_are_the_whole_mozilla_store() {
+        let roots = bundled_root_certificates();
+        assert!(!roots.is_empty(), "Android would trust no server at all");
+        assert_eq!(roots.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    }
+
+    #[tokio::test]
+    async fn a_client_builds_trusting_only_the_bundled_roots() {
+        // `build()` is where reqwest turns the roots into a rustls store, and a
+        // root rustls can't parse fails the whole client. That code is the same
+        // on every target, so this catches on the host what would otherwise
+        // first surface as Android failing to log in.
+        let client = with_bundled_roots(client_builder())
+            .homeserver_url("https://matrix.example.org")
+            .build()
+            .await;
+        assert!(client.is_ok(), "{:?}", client.err());
+    }
 
     #[tokio::test]
     async fn a_replacement_syncer_waits_for_the_aborted_one_to_be_dropped() {
