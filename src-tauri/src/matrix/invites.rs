@@ -152,11 +152,12 @@ mod tests {
         assert_eq!(real_name(RoomDisplayName::Calculated("Bob".into())).as_deref(), Some("Bob"));
     }
 
-    /// `get_invites` runs on every room-list refresh. `Room::is_encrypted`
-    /// fetches the encryption state from the server until a sync has marked it
-    /// known, which stripped invite state never does — and the server refuses
-    /// a non-member's state read, so it never becomes known: one failing
-    /// request per invite per refresh, forever, and the flag always false.
+    /// `get_invites` runs on every room-list refresh.
+    /// `Room::latest_encryption_state` (0.9's `is_encrypted`) fetches the
+    /// encryption state from the server until a sync has marked it known,
+    /// which stripped invite state never does — and the server refuses a
+    /// non-member's state read, so it never becomes known: one failing request
+    /// per invite per refresh, forever, and the flag always false.
     #[tokio::test]
     async fn listing_invites_reads_only_the_stripped_state() {
         use crate::matrix::test_support::{TestHomeserver, ME};

@@ -323,9 +323,11 @@ pub type ChildRemoval = (
     matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>,
 );
 
-/// Write space-child removals the SDK dropped into the local store (see
+/// Write space-child removals into the local store (see
 /// `room_list_watch::removed_space_children`). Called from the sync loop after
-/// the SDK has saved the response, so these land on top of it.
+/// the SDK has saved the response, so these land on top of it. matrix-sdk 0.9
+/// dropped these events; 0.20 stores them itself, so this now rewrites what is
+/// already there, until its removal (#190).
 pub async fn persist_child_removals(client: &Client, removals: Vec<ChildRemoval>) {
     if removals.is_empty() {
         return;

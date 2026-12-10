@@ -86,7 +86,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 # index DB is page-encrypted at rest under the keyring store key; matrix-sdk's
 # own unkeyed stores keep working (SQLCipher is a drop-in superset of SQLite).
 # Android is excluded (SQLCipher's OpenSSL crypto doesn't cross-compile cleanly —
-# the same reason matrix-sdk uses rustls there); the index is desktop/iOS-only.
+# the same reason our own reqwest uses rustls there); the index is desktop/iOS-only.
 rusqlite = { version = "0.41", features = ["bundled-sqlcipher"] }
 
 # Native save dialogs. On Linux the `xdg-portal` backend talks to the XDG

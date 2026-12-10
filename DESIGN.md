@@ -1013,13 +1013,16 @@ account *did* join inside it are listed. (For a while the store alone answered,
 calling every unknown child a room, and those rooms vanished from the parent.)
 If the server won't answer, unknown children are listed by ID only.
 
-Removed children need help from us. The spec removes a child by replacing its
-event with one that has no `via`, and matrix-sdk 0.9 drops any state event it
-cannot deserialize — ruma requires `via` — so the SDK never stores a removal
-and the old child would stay listed forever. Every sync therefore writes those
-raw removal events into the store itself, before signalling the refresh
-(`room_list_watch::apply_sync_response` → `removed_space_children` →
-`spaces::persist_child_removals`). "Every sync" includes a push wake's: it
+Removed children used to need help from us. The spec removes a child by
+replacing its event with one that has no `via`, and matrix-sdk 0.9 dropped any
+state event it could not deserialize — ruma requires `via` — so the SDK never
+stored a removal and the old child would have stayed listed forever. Every sync
+therefore writes those raw removal events into the store itself, before
+signalling the refresh (`room_list_watch::apply_sync_response` →
+`removed_space_children` → `spaces::persist_child_removals`). matrix-sdk 0.20
+no longer needs this: it stores state events by type and state key whatever
+their content, via-less removals included, so the write now repeats what the
+SDK saved. It stays until its removal, tracked in #190. "Every sync" includes a push wake's: it
 advances the stored token like the warm loop does, so a response it skipped
 would never be seen again — the warm loop resumes after it. And because every store written before this
 build already holds children removed while it ran (`/hierarchy` used to hide
@@ -1538,7 +1541,7 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 - [x] Per-room display name (`:myroomnick`)
 - [x] Reordering rooms within a space (`m.space.child` `order`, minimal writes)
 - [x] Room directory & federated room search
-- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (matrix-sdk event cache, offline) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
+- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else the matrix-sdk event cache, offline — since 0.20 only the cache's in-memory chunk, i.e. the room's most recent events, #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
 - [x] Spaces: hierarchy display, space-scoped room lists, restricted joins
 - [x] Threads (m.thread relation) — replies carry media and MSC2530 captions,
       converted by the same code path as the main timeline. Replies *inside* a
@@ -2042,7 +2045,7 @@ alongside `openExternalUrl` opened every link twice.
 - **Encrypted attachments.** In an encrypted room the bytes are encrypted
   before upload and the event references them as an `m.file` source carrying the
   key, never a plaintext `mxc://`. The room decides this, not the call site:
-  the upload takes the `Room` and asks `is_encrypted()` itself, so no send path
+  the upload takes the `Room` and asks `latest_encryption_state()` itself, so no send path
   can skip the question, and a room whose state cannot be read is treated as
   encrypted. Applies to images (pasted and picked), files, videos and GIFs.
   Stickers are exempt — they reference media from an existing MSC2545 pack
@@ -2053,9 +2056,13 @@ alongside `openExternalUrl` opened every link twice.
   GIFs, `upload_media`, avatars) maps that to "File (56.3 MB) is too large for
   your homeserver's upload limit. Try a smaller file, or ask your server admin
   to raise the limit." instead of the SDK's `[413] <non-json-bytes>`
-  (`upload_error_message` in `matrix/media.rs`). There is no pre-check against
-  `m.upload.size`: matrix-sdk 0.9 has no cached accessor for it, and an extra
-  config request per send is not worth it for an error the server reports anyway.
+  (`upload_error_message` in `matrix/media.rs`). Quark adds no pre-check of its
+  own against `m.upload.size`, but since matrix-sdk 0.20 the SDK makes one before
+  every upload (`Client::load_or_fetch_max_upload_size`: one `/media/config`
+  request, then cached): a file over the advertised limit fails locally with the
+  SDK's `MediaTooLargeToUpload` before any bytes are sent, and so does every
+  upload to a server whose media config omits `m.upload.size`
+  (`FetchMaxUploadSizeFailed`).
 - **Attachment progress.** Attaching is several phases the user cannot see —
   reading the picked file's bytes, handing them across IPC, then the upload
   itself — and on Android a multi-megabyte pick spends long enough in the first

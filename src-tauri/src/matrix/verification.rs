@@ -9,8 +9,9 @@
 //! input, logs every transition, and pushes a [`VerificationUpdate`] to the
 //! frontend on [`EVENT_VERIFICATION_STATE`].
 //!
-//! Facts about matrix-sdk(-crypto) 0.9 this module is built around (checked
-//! against the crate source, not assumed):
+//! Facts about matrix-sdk(-crypto) 0.20 this module is built around (checked
+//! against the crate source, not assumed; first written against 0.9, and
+//! re-checked after the upgrade, when only the emoji condition below changed):
 //!
 //! - **One flow per user at a time.** `VerificationMachine::insert_request` and
 //!   `VerificationCache::insert` cancel *both* the old and the new flow when a
@@ -39,7 +40,10 @@
 //!   SAS the other side started must be accepted (`m.key.verification.accept`)
 //!   before keys are exchanged; the watcher does that automatically — consent was
 //!   given when the request was sent/accepted.
-//! - **Emoji exist only in `KeysExchanged` / `MacReceived`.**
+//! - **Emoji exist only in `SasState::KeysExchanged`**, the public state both
+//!   the inner `KeysExchanged` and `MacReceived` states map to, and since 0.20
+//!   only when emoji was among the negotiated SAS methods: `emoji()` is `None`
+//!   for a decimal-only SAS.
 //! - **Observables coalesce**: a subscriber sees the latest value, not every
 //!   intermediate one, so the watcher re-reads full state on each wake-up.
 

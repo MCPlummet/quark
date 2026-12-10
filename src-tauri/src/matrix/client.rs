@@ -356,7 +356,8 @@ pub async fn set_display_name(client: &Client, name: String) -> Result<(), Strin
 }
 
 /// Upload a new avatar image and set it as the account avatar. Returns the
-/// mxc:// URI (`Account::upload_avatar` performs both steps in matrix-sdk 0.9).
+/// mxc:// URI (`Account::upload_avatar` performs both steps: `Media::upload`,
+/// then `set_avatar_url`).
 pub async fn set_avatar(
     client: &Client,
     data_base64: &str,

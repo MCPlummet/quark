@@ -203,10 +203,16 @@ pub async fn get_timeline(
     Ok(TimelinePage { events, prev_batch })
 }
 
-/// Tier 2 — search the locally cached/persisted events for a room via the
-/// matrix-sdk event cache. No network round-trip: it reads whatever sync (and
-/// any cache-backed pagination) has already stored, decrypting in memory using
-/// the on-disk keys. Returns matches oldest-first.
+/// Tier 2 — search the locally cached events for a room via the matrix-sdk
+/// event cache, decrypting in memory using the on-disk keys. No network
+/// round-trip. Returns matches oldest-first.
+///
+/// It sees only what the event cache holds *in memory*, which since matrix-sdk
+/// 0.20 is not everything sync has stored: the cache loads a room lazily, the
+/// last chunk first (`load_last_chunk`), and shrinks back to it once its
+/// subscribers are gone, so older stored events are reached only by paginating.
+/// Unless the search index answers first, this tier therefore searches the
+/// room's most recent chunk (#189).
 pub async fn search_room_cache(
     client: &Client,
     room_id: &str,

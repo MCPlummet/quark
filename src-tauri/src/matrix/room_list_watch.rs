@@ -157,10 +157,15 @@ fn child_removal<T>(raw: &Raw<T>) -> Option<String> {
 /// Space-child removals in this response's joined rooms, as
 /// `(space, child, raw event)`.
 ///
-/// matrix-sdk 0.9 throws away any state event it cannot deserialize, and ruma
-/// requires `via` on `m.space.child` — so the SDK never stores a removal, and
-/// the removed child stays in the local store with its old `via` for good.
-/// These are what `spaces::persist_child_removals` writes back.
+/// These are what `spaces::persist_child_removals` writes back. That was a
+/// workaround for matrix-sdk 0.9, which threw away any state event it could not
+/// deserialize — and ruma requires `via` on `m.space.child`, so the SDK never
+/// stored a removal and the removed child stayed in the store for good. 0.20
+/// stores such removals itself: it keys state events by type and state key
+/// alone (`RawStateEventWithKeys::try_from_raw_state_event` in
+/// matrix-sdk-base) and saves the raw event whether or not its content
+/// deserializes. Writing them again is now redundant but harmless; removing
+/// the workaround is tracked in #190.
 pub fn removed_space_children(response: &SyncResponse) -> Vec<crate::matrix::spaces::ChildRemoval> {
     let mut out = Vec::new();
     for (room_id, update) in &response.rooms.joined {

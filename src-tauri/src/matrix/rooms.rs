@@ -73,8 +73,8 @@ impl From<matrix_sdk::sync::UnreadNotificationsCount> for RoomUnread {
 /// Live record of each room's most-recent message timestamp (ms since epoch),
 /// fed by the sync event handlers in `events.rs`. `get_rooms` reads from here
 /// instead of probing `/messages` per room — `Room::messages()` is always a
-/// network round-trip in matrix-sdk 0.9, so the old per-room probe made every
-/// room-list refresh cost N HTTP calls.
+/// network round-trip (it sends `/messages` and never reads the event cache),
+/// so the old per-room probe made every room-list refresh cost N HTTP calls.
 ///
 /// Persisted as JSON (timestamps only — message content never touches disk,
 /// for the same at-rest reasons the search index is SQLCipher-encrypted).
@@ -224,7 +224,8 @@ pub fn snippet(body: &str, max_chars: usize) -> String {
 /// display-name changes fan out an m.room.member event to every shared room)
 /// outrank real conversations. The server-side type filter keeps noise from
 /// eating the small page; `convert_raw_message_like` re-checks client-side.
-/// Always a network round-trip in matrix-sdk 0.9 — callers cache the result.
+/// Always a network round-trip (`Room::messages` never reads the event cache)
+/// — callers cache the result.
 async fn probe_last_message(room: &matrix_sdk::Room) -> Option<LastEventInfo> {
     let mut opts = matrix_sdk::room::MessagesOptions::backward();
     opts.limit = matrix_sdk::ruma::UInt::from(8u32);
@@ -409,7 +410,7 @@ pub async fn get_rooms(client: &Client, recency: &RecencyState) -> Result<Vec<Ro
     // Mute state is read from the account's push ruleset, and doing so costs no
     // network — checked deliberately, since this function is the room-list
     // refresh path that the `RecencyState` comment above exists to keep cheap.
-    // In matrix-sdk 0.9 `Client::notification_settings()` resolves the ruleset
+    // In matrix-sdk 0.20 `Client::notification_settings()` resolves the ruleset
     // via `Account::push_rules()`, which reads
     // `store().get_account_data_event_static::<PushRulesEventContent>()` — the
     // local state store, kept current by sync (the HTTP variant is the
