@@ -6,15 +6,17 @@
 //   start [app]          new session: launches the app (default /opt/e2e/quark-app)
 //   stop                 end the session; the app quits
 //   status               driver status and the current session id
-//   js <code>            run code in the page; `await` works. Code without a
-//                        `return` is treated as one expression. Prints JSON.
+//   js <code>            run code in the page; `await` works. Code that parses
+//                        as an expression prints its value; anything else runs
+//                        as a function body (end it with `return …`). Prints JSON.
 //   shot                 PNG of the window, raw bytes on stdout
 //   click <css>          click the first match
 //   type <css> <text>    send text to the first match
 //   keys <seq>           keys to the focused element: plain text plus {Enter},
 //                        {Esc}, {Tab}, {Up}, {Ctrl+k}, {Shift+Tab}, … (see KEYS)
 //   text [css]           innerText of the first match (default: body)
-//   wait <css> [ms]      until the selector matches (default 15000 ms)
+//   wait <css> [time]    until the selector matches; time in ms, or with an
+//                        `s` suffix (default 15s)
 
 import { readFileSync, writeFileSync, rmSync } from "node:fs";
 
@@ -32,6 +34,15 @@ const KEYS = {
   meta: "", cmd: "", super: "",
 };
 
+// A WebDriver error response; `code` is its W3C error code ("no such
+// element", "javascript error", …), or undefined if the driver sent none.
+class WdError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
 async function call(method, path, body, timeoutMs = 60_000) {
   const res = await fetch(BASE + path, {
     method,
@@ -42,7 +53,10 @@ async function call(method, path, body, timeoutMs = 60_000) {
   const json = await res.json().catch(() => ({}));
   if (!res.ok || json.value?.error) {
     const v = json.value ?? {};
-    throw new Error(`${method} ${path}: ${v.error ?? res.status} ${v.message ?? ""}`.trim());
+    throw new WdError(
+      v.error,
+      `${method} ${path}: ${v.error ?? res.status} ${v.message ?? ""}`.trim(),
+    );
   }
   return json.value;
 }
@@ -117,13 +131,31 @@ const commands = {
     return JSON.stringify({ ...status, session: id });
   },
 
+  // The code runs as an expression if it parses as one, else as a function
+  // body. Which, a probe decides first: WebKitWebDriver answers a script that
+  // doesn't compile with "javascript error" and only the parser's message (no
+  // SyntaxError type), exactly as it answers one that throws. So the probe
+  // only compiles the expression form, inside a function it never calls: a
+  // "javascript error" from it can only mean a syntax error, and the code
+  // itself runs once, in the form that parsed. Newlines around the code keep
+  // a trailing `//` comment from swallowing the wrapper.
   async js(code) {
-    const body = /\breturn\b/.test(code) ? code : `return (${code});`;
+    let body = `return (\n${code.replace(/[\s;]+$/, "")}\n);`;
+    try {
+      await call("POST", s("/execute/sync"), {
+        script: `(async () => {\n${body}\n}); return true;`,
+        args: [],
+      });
+    } catch (err) {
+      if (err.code !== "javascript error") throw err;
+      body = code;
+    }
     const script = `
       const done = arguments[arguments.length - 1];
-      (async () => { ${body} })().then(
+      (async () => {\n${body}\n})().then(
         (value) => done({ ok: value === undefined ? null : value }),
-        (err) => done({ err: String(err && err.stack || err) }),
+        // JavaScriptCore's stack is frames only: the message goes first.
+        (err) => done({ err: String(err) + (err && err.stack ? "\\n" + err.stack : "") }),
       );`;
     const out = await call("POST", s("/execute/async"), { script, args: [] });
     if (out && "err" in out) throw new Error(out.err);
@@ -154,14 +186,19 @@ const commands = {
     return call("GET", s(`/element/${await find(css)}/text`));
   },
 
-  async wait(css, ms = "15000") {
-    const deadline = Date.now() + Number(ms);
+  async wait(css, time = "15s") {
+    const m = /^(\d+)(ms|s)?$/.exec(time);
+    if (!m) throw new Error(`wait: time must be ms, or seconds with an s suffix: not "${time}"`);
+    const deadline = Date.now() + Number(m[1]) * (m[2] === "s" ? 1000 : 1);
     for (;;) {
       try {
         await find(css);
         return;
       } catch (err) {
-        if (Date.now() > deadline) throw err;
+        // Only a missing element is worth waiting out: a bad selector or a
+        // dead session fails the same way every time.
+        if (err.code !== "no such element") throw err;
+        if (Date.now() > deadline) throw new Error(`wait: nothing matched ${css} within ${time}`);
         await new Promise((r) => setTimeout(r, 250));
       }
     }
