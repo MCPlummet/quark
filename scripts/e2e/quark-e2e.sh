@@ -122,7 +122,8 @@ cmd_logs() {
       *) name="$arg" ;;
     esac
   done
-  cx tail -n 200 "${follow[@]}" "/work/logs/$name.log"
+  # ${a[@]+…}: bash 3.2 (macOS) treats an empty array as unset under set -u.
+  cx tail -n 200 ${follow[@]+"${follow[@]}"} "/work/logs/$name.log"
 }
 
 cmd_shell() { require_running; container exec -it -u quark -w /work/src "$NAME" bash; }
