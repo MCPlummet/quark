@@ -24,8 +24,13 @@ pub enum PushWake {
     Event { room_id: String, event_id: String },
     /// A counts-only push: the unread count moved with no event to show. Sent
     /// when notifications are read elsewhere, so the answer is never "notify"
-    /// — but it is often "un-notify", which is why the room id is kept. A
-    /// homeserver that omits it leaves nothing actionable at all.
+    /// — but it is often "un-notify", which is why the room id is kept.
+    ///
+    /// Synapse omits it: its read-receipt push is `{"counts": {"unread": N}}`
+    /// with N the account-wide total. That still says the user read *something*
+    /// somewhere, so a missing room id is answered by asking the homeserver
+    /// which notifications on screen are read (see [`WakePlan::Reconcile`])
+    /// rather than ignored.
     ///
     /// `unread` is what makes "read elsewhere" a claim rather than an
     /// assumption: a counts push whose count went *up* is not a room the user
@@ -104,6 +109,18 @@ pub enum WakePlan {
     /// the work is subtraction: no network, no store, no lease — just tell the
     /// OS to drop what it is still showing.
     Dismiss { room_id: String },
+    /// A counts push with no room id — Synapse's only read-receipt push. Some
+    /// notification on screen may have been read elsewhere, and only the
+    /// homeserver knows which: ask it, per event, which of the notifications it
+    /// generated the user has read (`GET /notifications`), and take down
+    /// exactly those that are on screen. No client is built and no store is
+    /// opened.
+    ///
+    /// The count is not trusted to stand in for that, even at zero. Synapse
+    /// computes it in the background and sends it with no ordering against
+    /// event pushes, so a zero retried late can land after a newer message was
+    /// posted — and dismissing on it would take that message down unseen.
+    Reconcile,
     /// Stand down. The reason is kept because these are the interesting lines
     /// in a bug report about push that "does nothing".
     Ignore(IgnoreReason),
@@ -121,8 +138,8 @@ pub enum IgnoreReason {
     /// ([`WakePlan::HandOff`]) — because a loop that merely claims liveness is
     /// not a loop that will deliver, and a message push is not safe to drop.
     WarmSyncRunning,
-    /// A counts-only push that named no room. Nothing to render and nothing to
-    /// dismiss against.
+    /// A counts-only push that named no room and carried no count. Nothing to
+    /// render, and nothing says anything was read.
     NothingToShow,
     /// A counts-only push whose room still has unread messages. It moved the
     /// badge but it is not the "read on another device" signal a dismissal
@@ -133,16 +150,19 @@ pub enum IgnoreReason {
 
 /// What a wake produced, once it ran.
 ///
-/// Two lists rather than one, because a wake can now *subtract*: a push saying
-/// the user read a room elsewhere is answered by taking that room's
-/// notifications down, and the only thing that still knows what is on screen
-/// after a cold push is the OS itself.
+/// More than one list, because a wake can *subtract*: a push saying the user
+/// read something elsewhere is answered by taking notifications down, and the
+/// only thing that still knows what is on screen after a cold push is the OS
+/// itself.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WakeOutcome {
     /// Notifications to post.
     pub specs: Vec<crate::notify::NotificationSpec>,
-    /// Room ids whose live notifications should be dismissed.
+    /// Room ids whose live notifications should all be dismissed.
     pub dismiss: Vec<String>,
+    /// Single notifications to dismiss, by id ([`crate::notify::NotificationSpec::id`]):
+    /// what a reconcile found read, in rooms that may still hold unread ones.
+    pub dismiss_ids: Vec<i32>,
 }
 
 impl WakeOutcome {
@@ -152,11 +172,15 @@ impl WakeOutcome {
     }
 
     fn posting(specs: Vec<crate::notify::NotificationSpec>) -> Self {
-        WakeOutcome { specs, dismiss: Vec::new() }
+        WakeOutcome { specs, ..Self::default() }
     }
 
     fn dismissing(room_id: String) -> Self {
-        WakeOutcome { specs: Vec::new(), dismiss: vec![room_id] }
+        WakeOutcome { dismiss: vec![room_id], ..Self::default() }
+    }
+
+    fn dismissing_ids(ids: Vec<i32>) -> Self {
+        WakeOutcome { dismiss_ids: ids, ..Self::default() }
     }
 }
 
@@ -199,8 +223,253 @@ pub fn plan_wake(wake: &PushWake, push_enabled: bool, warm: WarmSync) -> WakePla
         PushWake::Clear { room_id: Some(room_id), .. } => {
             WakePlan::Dismiss { room_id: room_id.clone() }
         }
-        PushWake::Clear { room_id: None, .. } => WakePlan::Ignore(IgnoreReason::NothingToShow),
+        // No room named: the count is account-wide, and says only that
+        // something changed. What was read is the homeserver's to say, per
+        // event, whatever the count is.
+        PushWake::Clear { room_id: None, unread: Some(_) } => WakePlan::Reconcile,
+        PushWake::Clear { room_id: None, unread: None } => WakePlan::Ignore(IgnoreReason::NothingToShow),
     }
+}
+
+// ─── Read elsewhere, room unknown ────────────────────────────────────────────
+
+/// How long a reconcile may take, waiting its turn included. It is a few small
+/// requests, but they run inside the push service's foreground window, and a
+/// slow server must not hold that open: giving up leaves the shade as it was,
+/// which is what the push would have done before.
+const RECONCILE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Notifications fetched per `/notifications` page, and the most pages one
+/// reconcile reads. The newest 300 the homeserver generated cover anything a
+/// shade realistically still shows; an older notification is left up rather
+/// than chased.
+const NOTIFICATIONS_PAGE: u32 = 100;
+const NOTIFICATIONS_PAGES: usize = 3;
+
+/// One reconcile at a time. Synapse sends a badge push for every read on every
+/// device, so a burst of reading is a burst of pushes; queued, each is a few
+/// indexed lookups, and each later one sees the later state. (Not
+/// [`WakeGuard`]: that coalesces syncs, where the first one covers the rest. A
+/// reconcile that started before a read cannot answer for it.)
+static RECONCILE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A message notification on screen, as Kotlin reports it
+/// (`PushNotifier.liveNotifications`): its id, which is
+/// [`crate::notify::stable_id`] of the event it shows, and the room it is
+/// grouped under. Group summaries are not reported — they stand for a room,
+/// not an event, and go when the room's last message does.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LiveNotification {
+    pub id: i32,
+    pub room: String,
+}
+
+/// The reported notifications that belong to a room, once each.
+fn room_notifications(live: &[LiveNotification]) -> Vec<LiveNotification> {
+    let mut out: Vec<LiveNotification> = Vec::new();
+    for n in live {
+        if n.room.starts_with('!') && !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+/// Answer [`WakePlan::Reconcile`]: dismiss the notifications on screen whose
+/// event the homeserver says the user has read. Every failure dismisses
+/// nothing — a notification left up is recoverable, one wrongly taken down is
+/// a message the user never sees.
+async fn reconcile_read_notifications(data_dir: &std::path::Path, live: &[LiveNotification]) -> WakeOutcome {
+    let live = room_notifications(live);
+    if live.is_empty() {
+        tracing::info!("Push wake: counts push, but no room notifications are on screen");
+        return WakeOutcome::nothing();
+    }
+    let work = async {
+        let _turn = RECONCILE_TURN.lock().await;
+        server_notifications(data_dir, &live).await
+    };
+    match tokio::time::timeout(RECONCILE_BUDGET, work).await {
+        Ok(Ok(server)) => {
+            let read = read_on_screen(&live, &server);
+            tracing::info!(
+                "Push wake: {} of {} notification(s) on screen were read elsewhere",
+                read.len(),
+                live.len()
+            );
+            WakeOutcome::dismissing_ids(read)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("Push wake could not ask which notifications are read: {e}");
+            WakeOutcome::nothing()
+        }
+        Err(_) => {
+            tracing::warn!("Push wake gave up asking which notifications are read after {RECONCILE_BUDGET:?}");
+            WakeOutcome::nothing()
+        }
+    }
+}
+
+/// One notification the homeserver generated, and whether the user's read
+/// receipt in its room has passed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerNotification {
+    room_id: String,
+    event_id: String,
+    read: bool,
+}
+
+/// The notifications the homeserver generated for this user, newest first,
+/// paged until every one on screen is accounted for or the page budget runs
+/// out. If a later page fails, what the earlier ones said still stands — each
+/// answer is about one event.
+///
+/// `GET /notifications` rather than a filtered `/sync`, for three reasons:
+/// - It answers per *event*. A room's count can be zero while Quark shows a
+///   message the server never counted (a mention in an encrypted room set to
+///   mentions-only: the server cannot see the mention, Quark can). Such an
+///   event is simply not in this list, so it is never taken down.
+/// - Synapse caches `/sync` responses for two minutes, keyed on the request,
+///   and a reconcile's request repeats exactly; a second read within that
+///   window would be answered with the first one's counts. This endpoint is not
+///   cached.
+/// - An initial `/sync` does work for every joined room however tightly it is
+///   filtered; this is an indexed read of the user's own push actions.
+///
+/// Straight to the homeserver with the stored session rather than through a
+/// `Client`: building one opens the stores and an `OlmMachine`, which is the
+/// costly part of a cold wake and the risky part when the app may start
+/// alongside it. This needs neither, and writes nothing back.
+async fn server_notifications(
+    data_dir: &std::path::Path,
+    live: &[LiveNotification],
+) -> Result<Vec<ServerNotification>, String> {
+    let session = crate::secrets::load_session(data_dir)?.ok_or("No stored session")?;
+    let endpoint = client_api_url(&session.homeserver_url, "_matrix/client/v3/notifications")?;
+    let http = reqwest::Client::builder()
+        .timeout(RECONCILE_BUDGET)
+        .build()
+        .map_err(|e| format!("Could not build an HTTP client: {e}"))?;
+
+    let mut found = Vec::new();
+    let mut from: Option<String> = None;
+    for page_index in 0..NOTIFICATIONS_PAGES {
+        let (page, next) = match notifications_page(&http, &endpoint, &session.access_token, from.as_deref()).await {
+            Ok(page) => page,
+            Err(e) if page_index == 0 => return Err(e),
+            Err(e) => {
+                tracing::warn!("Push wake: stopping at page {page_index} of /notifications: {e}");
+                break;
+            }
+        };
+        let last_page = page.is_empty() || next.is_none();
+        found.extend(page);
+        if last_page || accounted_for(live, &found) {
+            break;
+        }
+        from = next;
+    }
+    Ok(found)
+}
+
+/// One page of `GET /notifications`, from `from` (the previous page's
+/// `next_token`) or from the newest.
+async fn notifications_page(
+    http: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    access_token: &str,
+    from: Option<&str>,
+) -> Result<(Vec<ServerNotification>, Option<String>), String> {
+    let mut url = endpoint.clone();
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("limit", &NOTIFICATIONS_PAGE.to_string());
+        if let Some(from) = from {
+            query.append_pair("from", from);
+        }
+    }
+    let response = http
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Notifications request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Notifications request returned {}", response.status()));
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Unreadable notifications response: {e}"))?;
+    Ok(parse_notifications_page(&body))
+}
+
+/// `path` under the session's homeserver URL. That URL is the resolved one the
+/// client was built with, so no discovery is needed — but it may carry a path
+/// prefix, and `join` replaces the last path segment unless the path ends in
+/// `/`, which would drop it.
+fn client_api_url(homeserver: &str, path: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(homeserver).map_err(|e| format!("Bad homeserver URL: {e}"))?;
+    if !url.path().ends_with('/') {
+        let prefixed = format!("{}/", url.path());
+        url.set_path(&prefixed);
+    }
+    url.join(path).map_err(|e| format!("Bad endpoint URL: {e}"))
+}
+
+/// One `/notifications` page and the token for the next. An entry without a
+/// room or event id is skipped; one without `read` counts as unread, which can
+/// only keep a notification up.
+fn parse_notifications_page(body: &serde_json::Value) -> (Vec<ServerNotification>, Option<String>) {
+    let page = body
+        .get("notifications")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    Some(ServerNotification {
+                        room_id: entry.get("room_id")?.as_str()?.to_owned(),
+                        event_id: entry.pointer("/event/event_id")?.as_str()?.to_owned(),
+                        read: entry.get("read").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let next = body
+        .get("next_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    (page, next)
+}
+
+/// Whether every notification on screen has turned up in what the homeserver
+/// returned so far, read or not — at which point there is nothing left to page
+/// for.
+fn accounted_for(live: &[LiveNotification], server: &[ServerNotification]) -> bool {
+    let seen: std::collections::HashSet<(&str, i32)> = server
+        .iter()
+        .map(|n| (n.room_id.as_str(), crate::notify::stable_id(&n.event_id)))
+        .collect();
+    live.iter().all(|n| seen.contains(&(n.room.as_str(), n.id)))
+}
+
+/// The ids of the notifications on screen whose event the homeserver reports
+/// read. Matched on room *and* id, so a notification is only ever taken down
+/// on the server's word about that very event. One the server never listed —
+/// older than the pages read, or never counted by it at all — stays.
+fn read_on_screen(live: &[LiveNotification], server: &[ServerNotification]) -> Vec<i32> {
+    let read: std::collections::HashSet<(&str, i32)> = server
+        .iter()
+        .filter(|n| n.read)
+        .map(|n| (n.room_id.as_str(), crate::notify::stable_id(&n.event_id)))
+        .collect();
+    live.iter()
+        .filter(|n| read.contains(&(n.room.as_str(), n.id)))
+        .map(|n| n.id)
+        .collect()
 }
 
 // ─── Coalescing concurrent wakes ─────────────────────────────────────────────
@@ -837,6 +1106,12 @@ impl Collector {
 /// `app_data_dir()` *and* `app_config_dir()` both resolve to there — so the
 /// store, the secrets and `notifications.toml` are all under this one path.
 ///
+/// `live` is every notification the OS is showing for this app, as Kotlin read
+/// it just before the call: its id and group key. Room notifications are
+/// grouped by room id; anything else (a foreground-service notice) is ignored.
+/// Only the OS knows this after a cold start, and a counts push that names no
+/// room has nothing else to dismiss against.
+///
 /// Deliberately runs a real (if bounded) sync rather than fetching the single
 /// event the push named. The SDK's `Vec<Action>` extractor hands the handler the
 /// server's own push-rule evaluation, which means `notify::evaluate` sees
@@ -846,6 +1121,7 @@ impl Collector {
 pub async fn run_wake(
     data_dir: &std::path::Path,
     wake: &PushWake,
+    live: &[LiveNotification],
 ) -> Result<WakeOutcome, String> {
     let config = crate::notifications::load_notification_config_from(data_dir);
     if let PushWake::Event { room_id, event_id } = wake {
@@ -876,6 +1152,7 @@ pub async fn run_wake(
             tracing::info!("Push wake dismissing notifications for {room_id}");
             return Ok(WakeOutcome::dismissing(room_id));
         }
+        WakePlan::Reconcile => return Ok(reconcile_read_notifications(data_dir, live).await),
         WakePlan::Ignore(reason) => {
             tracing::info!("Push wake ignored: {reason:?}");
             return Ok(WakeOutcome::nothing());
@@ -1878,6 +2155,143 @@ mod tests {
         let wake = parse_wake(payload).expect("valid notification");
         assert_eq!(wake, PushWake::Clear { room_id: Some("!a:x".to_owned()), unread: None });
         assert_eq!(plan_wake(&wake, true, WarmSync::Absent), WakePlan::Dismiss { room_id: "!a:x".to_owned() });
+    }
+
+    // ── Read elsewhere, room unknown (Synapse's badge push) ──────────────────
+
+    /// Synapse's `_send_badge` body, as the UnifiedPush gateway forwards it.
+    const SYNAPSE_BADGE_PUSH: &str = r#"{
+        "notification": {
+            "id": "", "type": null, "sender": "",
+            "counts": { "unread": 0 },
+            "devices": [{ "app_id": "tel.quark.app.android", "pushkey": "https://ntfy.sh/x" }]
+        }
+    }"#;
+
+    #[test]
+    fn synapse_s_badge_push_asks_which_notifications_were_read_even_at_zero() {
+        // A zero can arrive late (Synapse retries it, unordered against event
+        // pushes), so even "everything is read" is checked rather than trusted.
+        let wake = parse_wake(SYNAPSE_BADGE_PUSH).expect("valid notification");
+        assert_eq!(wake, PushWake::Clear { room_id: None, unread: Some(0) });
+        assert_eq!(plan_wake(&wake, true, WarmSync::Absent), WakePlan::Reconcile);
+        let wake = PushWake::Clear { room_id: None, unread: Some(3) };
+        assert_eq!(plan_wake(&wake, true, WarmSync::Absent), WakePlan::Reconcile);
+    }
+
+    #[test]
+    fn roomless_clears_keep_the_gates_a_room_dismissal_has() {
+        for unread in [Some(0), Some(3)] {
+            let wake = PushWake::Clear { room_id: None, unread };
+            // A live app clears rooms from the receipts it is about to see.
+            assert_eq!(
+                plan_wake(&wake, true, WarmSync::Live),
+                WakePlan::Ignore(IgnoreReason::WarmSyncRunning)
+            );
+            assert_eq!(plan_wake(&wake, false, WarmSync::Absent), WakePlan::Ignore(IgnoreReason::PushDisabled));
+            // It needs no sync, so a stalled loop is no reason to restart it.
+            assert_eq!(plan_wake(&wake, true, WarmSync::Stalled), WakePlan::Reconcile);
+        }
+    }
+
+    fn live(id: i32, room: &str) -> LiveNotification {
+        LiveNotification { id, room: room.to_owned() }
+    }
+
+    fn server(room: &str, event: &str, read: bool) -> ServerNotification {
+        ServerNotification { room_id: room.to_owned(), event_id: event.to_owned(), read }
+    }
+
+    fn id_of(event: &str) -> i32 {
+        crate::notify::stable_id(event)
+    }
+
+    #[test]
+    fn only_room_notifications_count_as_on_screen_and_each_once() {
+        let reported = [live(1, "!a:x"), live(2, "quark-push-service"), live(3, "!b:x"), live(1, "!a:x"), live(4, "")];
+        assert_eq!(room_notifications(&reported), vec![live(1, "!a:x"), live(3, "!b:x")]);
+    }
+
+    #[test]
+    fn a_notifications_page_yields_each_event_its_read_flag_and_the_next_token() {
+        let body = serde_json::json!({
+            "next_token": "4021",
+            "notifications": [
+                { "room_id": "!a:x", "read": true,  "ts": 2, "actions": ["notify"], "event": { "event_id": "$new", "type": "m.room.encrypted" } },
+                { "room_id": "!a:x", "read": false, "ts": 1, "actions": ["notify"], "event": { "event_id": "$old" } },
+                { "room_id": "!b:x", "ts": 1, "event": { "event_id": "$no_flag" } },
+                { "room_id": "!c:x", "read": true, "event": {} },
+                { "read": true, "event": { "event_id": "$no_room" } }
+            ]
+        });
+        let (page, next) = parse_notifications_page(&body);
+        assert_eq!(page, vec![server("!a:x", "$new", true), server("!a:x", "$old", false), server("!b:x", "$no_flag", false)]);
+        assert_eq!(next.as_deref(), Some("4021"));
+        // Synapse's last page: no entries, and a null token.
+        let (page, next) = parse_notifications_page(&serde_json::json!({ "notifications": [], "next_token": null }));
+        assert!(page.is_empty() && next.is_none());
+    }
+
+    #[test]
+    fn only_notifications_the_server_reports_read_are_taken_down() {
+        let on_screen = [
+            live(id_of("$read"), "!a:x"),
+            live(id_of("$unread"), "!a:x"),
+            // The server never counted it (a mention it could not see in an
+            // encrypted room), so it says nothing about it either way.
+            live(id_of("$client_only"), "!a:x"),
+            // Read, but the id belongs to an event in another room.
+            live(id_of("$elsewhere"), "!b:x"),
+        ];
+        let reported = [
+            server("!a:x", "$unread", false),
+            server("!a:x", "$read", true),
+            server("!c:x", "$elsewhere", true),
+        ];
+        assert_eq!(read_on_screen(&on_screen, &reported), vec![id_of("$read")]);
+    }
+
+    #[test]
+    fn paging_stops_once_every_notification_on_screen_has_turned_up() {
+        let on_screen = [live(id_of("$1"), "!a:x"), live(id_of("$2"), "!b:x")];
+        assert!(!accounted_for(&on_screen, &[server("!a:x", "$1", true)]));
+        assert!(accounted_for(&on_screen, &[server("!a:x", "$1", true), server("!b:x", "$2", false)]));
+    }
+
+    #[test]
+    fn endpoints_keep_a_homeserver_path_prefix() {
+        let url = client_api_url("https://example.org/matrix", "_matrix/client/v3/notifications").expect("valid");
+        assert_eq!(url.as_str(), "https://example.org/matrix/_matrix/client/v3/notifications");
+        let url = client_api_url("https://example.org", "_matrix/client/v3/notifications").expect("valid");
+        assert_eq!(url.as_str(), "https://example.org/_matrix/client/v3/notifications");
+    }
+
+    #[tokio::test]
+    async fn a_reconcile_with_nothing_on_screen_asks_nobody() {
+        // No session exists in this directory, so reaching for the network
+        // would surface as a logged failure; the early return means it never
+        // gets that far.
+        let dir = std::env::temp_dir().join(format!("quark-reconcile-{}", std::process::id()));
+        let outcome = reconcile_read_notifications(&dir, &[live(7, "quark-push-service")]).await;
+        assert_eq!(outcome, WakeOutcome::nothing());
+    }
+
+    #[tokio::test]
+    async fn a_reconcile_that_cannot_ask_the_server_dismisses_nothing() {
+        let dir = std::env::temp_dir().join(format!("quark-reconcile-nosession-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = crate::notifications::NotificationConfig {
+            push_enabled: true,
+            ..Default::default()
+        };
+        crate::notifications::save_notification_config_to(&dir, &config).expect("config written");
+
+        let wake = PushWake::Clear { room_id: None, unread: Some(0) };
+        // No session in `dir`: the request cannot be made, and even a count of
+        // zero is then no licence to take anything down.
+        let outcome = run_wake(&dir, &wake, &[live(1, "!a:x"), live(2, "!b:x")]).await.expect("not an error");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(outcome, WakeOutcome::nothing());
     }
 
     /// The bug this guards. matrix-sdk persists the sync token *before* it

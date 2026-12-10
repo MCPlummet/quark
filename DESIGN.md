@@ -381,14 +381,18 @@ overwhelmed its own homeserver with:
   that was stopped: the "is one running?" check, the abort and the spawn all
   happen under the `SyncState` lock logout also takes. Restarting stamps the
   liveness clock, so a burst restarts the loop once. A dismissal push needs no
-  sync and leaves a stalled loop alone.
+  sync — at most a reconcile's `/notifications` lookup, below — and leaves a
+  stalled loop alone.
 - **One syncer per client, structurally.** `JoinHandle::abort` only requests
   cancellation, so "abort the old loop, spawn the new one" used to leave a
   window with both polling. Every syncer — the warm loop for its lifetime, a
   wake for its bounded sync — holds `client::SYNC_TURN`, so a replacement
   begins only once its predecessor has actually been dropped.
 - **A burst coalesces.** `WakeGuard` admits one push sync at a time, released on
-  `Drop` so a panicking sync reopens it instead of wedging push shut.
+  `Drop` so a panicking sync reopens it instead of wedging push shut. Reconciles
+  (below) queue on their own lock instead, one at a time: each is a few indexed
+  lookups, and unlike a sync, one that started before a read cannot answer for
+  it.
 - **One `Client` per store.** `background_client` reuses the app's client when
   there is one; two `Client`s over one store means two `OlmMachine`s, the
   documented cause of Olm-account corruption. Where no Tauri exists the cold
@@ -421,10 +425,11 @@ overwhelmed its own homeserver with:
   when there is nothing to salvage, because "empty because it timed out" and
   "empty because nothing was worth showing" are different bug reports.
 
-**A wake can also subtract.** A counts-only push carries no event but does carry
-a room id, and it is what a homeserver sends when the room was read on another
-device. That is answered with a dismissal — `WakeOutcome.dismiss`, honoured by
-`PushNotifier.cancelRoom` — without a client, a lease or a byte of network. The
+**A wake can also subtract.** A counts-only push carries no event, and it is
+what a homeserver sends when something was read on another device. When it
+names a room, that is answered with a dismissal — `WakeOutcome.dismiss`,
+honoured by `PushNotifier.cancelRoom` — without a client, a lease or a byte of
+network. The
 alternative is notifications the user already dealt with elsewhere sitting in
 the shade until they next open the app.
 
@@ -434,6 +439,52 @@ dealt with, and dismissing on it would clear notifications they have never seen
 — so only a count that is absent or zero dismisses (`IgnoreReason::StillUnread`
 covers the rest). Absent still dismisses because not every homeserver sends
 counts, and silence is not evidence the room is still waiting.
+
+**When the push names no room.** Synapse's read-receipt push carries no room:
+`_send_badge` sends `{"id": "", "type": null, "counts": {"unread": N}}`, where
+N is the account-wide total, and the UnifiedPush gateway forwards it unchanged.
+It says only that something was read somewhere, so it is checked against the
+homeserver, event by event (`WakePlan::Reconcile`):
+
+- Kotlin passes the message notifications on screen, each as its id and room
+  (`PushNotifier.liveNotifications`), into `nativeHandlePush`. A message
+  notification's id is `notify::stable_id` of its event id, so the event
+  behind each one can be recognised.
+- Rust asks `GET /notifications` for the notifications the homeserver
+  generated, newest first, each with a `read` flag: whether the user's read
+  receipt in that room has passed the event. It pages 100 at a time until
+  every notification on screen has turned up, up to 300.
+- The notifications on screen whose event is listed as read are dismissed by
+  id (`WakeOutcome.dismiss_ids`, honoured by `PushNotifier.cancelNotifications`,
+  which also takes down a room summary left with no messages under it).
+  Everything else stays: an event older than the pages read, a failed request,
+  or the 20-second budget running out.
+- The count is not trusted, even at zero. Synapse computes it in the background
+  and sends it unordered against event pushes, and retries a failed push, so a
+  zero can land after a newer message was posted.
+- No count at all is still ignored (`IgnoreReason::NothingToShow`).
+
+Why `/notifications` and not a filtered `/sync` of the rooms on screen:
+
+- **It answers per event.** In an encrypted room set to mentions-only, the
+  server cannot see a mention, so it counts nothing and pushes nothing, while
+  Quark, which decrypts, shows it. The room's count is zero, but that event is
+  not in `/notifications` at all, so it stays up.
+- **It isn't cached.** Synapse caches `/sync` responses for two minutes, keyed
+  on the request, and a reconcile's request repeats exactly.
+- **It's cheap.** An initial `/sync` does work for every joined room however
+  tightly it is filtered; this is an indexed read of the user's push actions.
+
+The request goes straight to the homeserver with the stored session, with no
+`Client` and no store, so it can't race the app starting.
+
+One known gap: Synapse decides `read` against one read receipt per room and
+does not tell threads apart. If the user has read a thread past a main-timeline
+message without reading that message, Synapse can report the message as read,
+and it goes. Reading a thread usually means the room was open, so this is rare.
+
+A live app still stands down for these pushes, because its receipt handler
+clears rooms itself.
 
 Notification dismissal asks Android for the live set rather than the in-process
 registry, which only knows what *this* process posted — after a cold push it is
