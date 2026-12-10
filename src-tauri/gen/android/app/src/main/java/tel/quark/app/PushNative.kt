@@ -53,11 +53,16 @@ object PushNative {
     if (!libraryLoaded) return NOTHING
     install(context)
 
+    // What is on screen, for a counts push that names no room: Synapse's
+    // "read elsewhere" push carries only the account-wide count, so Rust can
+    // only answer it against the rooms the shade is actually showing.
+    val liveRooms = JSONArray(PushNotifier.liveRooms(context)).toString()
+
     // Rust resolves the store, the session and notifications.toml under this
     // one path: Tauri's app_data_dir() and app_config_dir() both resolve to
     // Context.dataDir on Android.
     val json = try {
-      nativeHandlePush(payload, context.dataDir.absolutePath)
+      nativeHandlePush(payload, context.dataDir.absolutePath, liveRooms)
     } catch (e: Throwable) {
       Log.e(TAG, "Push handler failed", e)
       null
@@ -195,7 +200,7 @@ object PushNative {
       ?.let { Log.w(TAG, "Push $what: $it") }
   }
 
-  private external fun nativeHandlePush(payload: String, dataDir: String): String?
+  private external fun nativeHandlePush(payload: String, dataDir: String, liveRooms: String): String?
 
   private external fun nativeInstall(context: Context)
 

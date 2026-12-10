@@ -52,6 +52,11 @@ impl PushResult {
 /// singleton — so the symbol is this plain name. A `companion object` would
 /// mangle it to `…_00024Companion_…` and fail at call time, not at build time.
 ///
+/// `live_rooms` is a JSON array of the group keys of the notifications on
+/// screen (`PushNotifier.liveRooms`): what a counts push that names no room is
+/// answered against. Unreadable, it counts as none — that only ever means
+/// dismissing less.
+///
 /// Returns a JSON `PushResult` string. Errors travel in the payload rather than
 /// as a Java exception because the caller is a short-lived service with nothing
 /// useful to do with a throwable except log it.
@@ -61,6 +66,7 @@ pub extern "system" fn Java_tel_quark_app_PushNative_nativeHandlePush<'local>(
     _this: JObject<'local>,
     payload: JString<'local>,
     data_dir: JString<'local>,
+    live_rooms: JString<'local>,
 ) -> jstring {
     init_logging();
 
@@ -76,7 +82,13 @@ pub extern "system" fn Java_tel_quark_app_PushNative_nativeHandlePush<'local>(
             .get_string(&data_dir)
             .map_err(|e| format!("Unreadable data dir: {e}"))?
             .into();
-        Ok::<_, String>(handle_push(&payload, std::path::Path::new(&data_dir)))
+        let live_rooms = env
+            .get_string(&live_rooms)
+            .ok()
+            .map(String::from)
+            .map(|json| parse_live_rooms(&json))
+            .unwrap_or_default();
+        Ok::<_, String>(handle_push(&payload, std::path::Path::new(&data_dir), &live_rooms))
     }));
 
     let result = match result {
@@ -225,7 +237,7 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 /// the app *is* running, this is called from a Kotlin service thread rather than
 /// a tokio worker, so blocking on it is safe. Two worker threads: the work is
 /// one sync, and a woken phone should not pay for a thread per core.
-fn handle_push(payload: &str, data_dir: &std::path::Path) -> PushResult {
+fn handle_push(payload: &str, data_dir: &std::path::Path, live_rooms: &[String]) -> PushResult {
     let wake = match crate::push_wake::parse_wake(payload) {
         Ok(wake) => wake,
         Err(e) => return PushResult::failed(e),
@@ -240,12 +252,21 @@ fn handle_push(payload: &str, data_dir: &std::path::Path) -> PushResult {
         Err(e) => return PushResult::failed(format!("Could not start a runtime: {e}")),
     };
 
-    match runtime.block_on(scoped(crate::push_wake::run_wake(data_dir, &wake))) {
+    match runtime.block_on(scoped(crate::push_wake::run_wake(data_dir, &wake, live_rooms))) {
         Ok(outcome) => {
             PushResult { specs: outcome.specs, dismiss: outcome.dismiss, error: None }
         }
         Err(e) => PushResult::failed(e),
     }
+}
+
+/// The group keys Kotlin reported as on screen. Malformed input is logged and
+/// read as none, so it can only make a wake dismiss less.
+fn parse_live_rooms(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_else(|e| {
+        tracing::warn!("Unreadable list of live notifications ({e}); treating it as empty");
+        Vec::new()
+    })
 }
 
 // ─── Rust → Kotlin: posting without the plugin bridge ────────────────────────
@@ -439,3 +460,15 @@ pub fn init_logging() {
 /// subscriber the host already has is the right one.
 #[cfg(not(target_os = "android"))]
 pub fn init_logging() {}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_live_rooms;
+
+    #[test]
+    fn live_rooms_arrive_as_a_json_array_and_garbage_reads_as_none() {
+        assert_eq!(parse_live_rooms(r#"["!a:x","!b:x"]"#), vec!["!a:x".to_owned(), "!b:x".to_owned()]);
+        assert_eq!(parse_live_rooms("[]"), Vec::<String>::new());
+        assert_eq!(parse_live_rooms("not json"), Vec::<String>::new());
+    }
+}

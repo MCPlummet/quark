@@ -421,7 +421,7 @@ overwhelmed its own homeserver with:
   when there is nothing to salvage, because "empty because it timed out" and
   "empty because nothing was worth showing" are different bug reports.
 
-**A wake can also subtract.** A counts-only push carries no event but does carry
+**A wake can also subtract.** A counts-only push carries no event but may carry
 a room id, and it is what a homeserver sends when the room was read on another
 device. That is answered with a dismissal — `WakeOutcome.dismiss`, honoured by
 `PushNotifier.cancelRoom` — without a client, a lease or a byte of network. The
@@ -434,6 +434,30 @@ dealt with, and dismissing on it would clear notifications they have never seen
 — so only a count that is absent or zero dismisses (`IgnoreReason::StillUnread`
 covers the rest). Absent still dismisses because not every homeserver sends
 counts, and silence is not evidence the room is still waiting.
+
+**When the push names no room.** Synapse's read-receipt push carries no room:
+`_send_badge` sends `{"id": "", "type": null, "counts": {"unread": N}}`, where
+N is the account-wide total, and the UnifiedPush gateway forwards it unchanged.
+So the count decides:
+
+- **Zero:** everything was read. Every room on screen is dismissed
+  (`WakePlan::DismissAll`), with no network.
+- **Above zero:** some room on screen may have been read, and only the
+  homeserver knows which (`WakePlan::Reconcile`).
+  - Kotlin passes the group keys of the notifications on screen
+    (`PushNotifier.liveRooms`) into `nativeHandlePush`.
+  - Rust makes one `/sync?timeout=0&set_presence=offline` request, filtered to
+    those rooms with everything but a one-event timeline stripped out. It's
+    the same filter the iOS extension uses.
+  - The request goes straight to the homeserver with the stored session, with
+    no `Client` and no store, so it's cheap and can't race the app starting.
+  - Rooms whose `notification_count` is 0 are dismissed. A room missing from
+    the response, a failed request, or the 20-second budget running out
+    dismisses nothing.
+- **No count at all:** still ignored (`IgnoreReason::NothingToShow`).
+
+A live app still stands down for these pushes, because its receipt handler
+clears rooms itself.
 
 Notification dismissal asks Android for the live set rather than the in-process
 registry, which only knows what *this* process posted — after a cold push it is

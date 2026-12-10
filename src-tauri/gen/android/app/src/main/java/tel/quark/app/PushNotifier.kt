@@ -117,6 +117,27 @@ object PushNotifier {
   }
 
   /**
+   * The rooms with notifications on screen, by their group key (the room id).
+   *
+   * Asked of the OS for the same reason [cancelRoom] does: after a cold start
+   * nothing else knows. Anything not grouped under a room id — the push
+   * service's own foreground notice — is left out. Never throws; a failure
+   * reads as "nothing on screen", which can only make a wake dismiss less.
+   */
+  fun liveRooms(context: Context): List<String> {
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    return try {
+      manager.activeNotifications
+        .mapNotNull { it.notification?.group }
+        .filter { it.startsWith("!") }
+        .distinct()
+    } catch (e: Throwable) {
+      Log.w(TAG, "Could not list live notifications", e)
+      emptyList()
+    }
+  }
+
+  /**
    * Dismiss every notification belonging to a room.
    *
    * Asks the OS what is live instead of consulting a remembered list. The
