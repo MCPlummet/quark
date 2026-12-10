@@ -1529,6 +1529,11 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
   - An incoming request dismisses the startup "verify this session" prompt and the device picker; the
     prompt is not shown while a flow is live.
 - [x] Room and space creation (in a space, with access/encryption), join, leave, invite, kick, ban
+  - An invite sends the invite and nothing else. matrix-sdk 0.20 turns room-history sharing on invite
+    (MSC4268) on by default; `matrix::client::client_builder` deliberately turns it off, as 0.9 had it.
+    With it on, every invite would first download the room's keys from backup, upload them as an encrypted
+    bundle and send that to each of the invitee's devices, and any failure along the way cancels the
+    invite; joining after an invite would accept such a bundle too.
 - [x] Pending invites: list, accept, decline, live count and new-invite toast
 - [x] Per-room display name (`:myroomnick`)
 - [x] Reordering rooms within a space (`m.space.child` `order`, minimal writes)

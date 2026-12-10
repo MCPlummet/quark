@@ -89,7 +89,13 @@ pub async fn build_client(
 /// [`build_client`], and the test harness (`test_support`) directly, so tests
 /// run against the same configuration the app does.
 pub(crate) fn client_builder() -> matrix_sdk::ClientBuilder {
-    let builder = Client::builder();
+    // Room-history sharing on invite (MSC4268) is on by default since
+    // matrix-sdk 0.20, and kept off here, as 0.9 had it. With it on,
+    // `Room::invite_user_by_id` first downloads the room's keys from backup,
+    // uploads them as an encrypted bundle and sends that to each of the
+    // invitee's devices, and a failure at any step cancels the invite; joining
+    // after an invite would also accept a bundle from the inviter.
+    let builder = Client::builder().with_enable_share_history_on_invite(false);
     #[cfg(target_os = "android")]
     let builder = with_bundled_roots(builder);
     builder

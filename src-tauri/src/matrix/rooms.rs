@@ -2045,4 +2045,89 @@ mod tests {
         let picked = pick_best_dm(vec![(1, 0, "!invite:x".to_string())]);
         assert_eq!(picked.as_deref(), Some("!invite:x"));
     }
+
+    /// An invite sends the invite and nothing else. matrix-sdk 0.20 would, by
+    /// default, first share the room's history with the invitee (MSC4268):
+    /// download its keys from backup, upload them as a bundle and send that to
+    /// every one of the invitee's devices, cancelling the invite if any of it
+    /// fails. `client_builder` turns that off, as 0.9 had it.
+    #[tokio::test]
+    async fn an_invite_shares_no_room_history() {
+        use crate::matrix::test_support::{joined_rooms, own_join, TestHomeserver};
+        use serde_json::json;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let hs = TestHomeserver::new().await;
+        // History sharing needs our own cross-signing identity, a room whose
+        // visibility allows it and a key to share; without all three the SDK
+        // skips it whatever the setting, and this test would prove nothing.
+        for (route, body) in [
+            ("/_matrix/client/v3/keys/upload", json!({ "one_time_key_counts": {} })),
+            ("/_matrix/client/v3/keys/device_signing/upload", json!({})),
+            ("/_matrix/client/v3/keys/signatures/upload", json!({ "failures": {} })),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&hs.server)
+                .await;
+        }
+        hs.client
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .expect("bootstrap cross-signing");
+        let me = hs.client.user_id().expect("logged in").to_owned();
+        assert!(
+            hs.client.encryption().get_user_identity(&me).await.expect("store").is_some(),
+            "own identity in the store"
+        );
+
+        // No history visibility event: the spec's default, `shared`, which is
+        // a room whose history the SDK would share.
+        let room = "!share-history:example.org";
+        hs.sync(joined_rooms(&[(room, vec![own_join()])])).await;
+
+        // And a room key to share: the SDK skips an empty bundle too.
+        {
+            use matrix_sdk::encryption::vodozemac::{
+                megolm::{GroupSession, InboundGroupSession, SessionConfig},
+                Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            };
+            let outbound = GroupSession::new(SessionConfig::version_1());
+            let mut inbound =
+                InboundGroupSession::new(&outbound.session_key(), SessionConfig::version_1());
+            let keys: Vec<matrix_sdk_base::crypto::olm::ExportedRoomKey> =
+                serde_json::from_value(json!([{
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "room_id": room,
+                    "sender_key": Curve25519PublicKey::from(&Curve25519SecretKey::new()).to_base64(),
+                    "session_id": outbound.session_id(),
+                    "session_key": inbound.export_at(0).expect("index 0").to_base64(),
+                    "sender_claimed_keys": { "ed25519": Ed25519SecretKey::new().public_key().to_base64() },
+                    "shared_history": true,
+                }]))
+                .expect("exported room key");
+            let export = matrix_sdk_base::crypto::encrypt_room_key_export(&keys, "pass", 1)
+                .expect("encrypt export");
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("keys.txt");
+            std::fs::write(&file, export).unwrap();
+            let imported = hs.client.encryption().import_room_keys(file, "pass").await.expect("import");
+            assert_eq!(imported.imported_count, 1);
+        }
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/invite$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&hs.server)
+            .await;
+
+        invite_user(&hs.client, room, "@friend:example.org").await.expect("invite");
+
+        assert_eq!(hs.requests_to("/invite").await, 1);
+        assert_eq!(hs.requests_to("/room_keys/").await, 0, "no key backup download");
+        assert_eq!(hs.requests_to("/media/").await, 0, "no bundle upload");
+        assert_eq!(hs.requests_to("/sendToDevice/").await, 0, "no bundle sent");
+    }
 }
