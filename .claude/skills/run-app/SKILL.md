@@ -105,14 +105,24 @@ scripts/e2e/quark-e2e.sh up                 # image must exist: `quark-e2e.sh im
 scripts/e2e/quark-e2e.sh build              # sync the checkout in, tauri build --debug
 scripts/e2e/quark-e2e.sh wd start           # launches the app
 scripts/e2e/quark-e2e.sh wd keys '{Esc}gg'  # input to the focused element
-scripts/e2e/quark-e2e.sh wd js "return await window.__TAURI_INTERNALS__.invoke('get_rooms')"
+scripts/e2e/quark-e2e.sh wd js "await window.__TAURI_INTERNALS__.invoke('get_rooms')"
+scripts/e2e/quark-e2e.sh wd wait .room-list__item 30s
 scripts/e2e/quark-e2e.sh shot <file.png>    # then Read the PNG to see the window
 scripts/e2e/quark-e2e.sh logs               # the app's stdout/stderr
 ```
 
-`QUARK_E2E_SRC=<checkout>` (set at `up`) tests another worktree. Signing in is
-the user's job: if the app is on its login screen, ask them to sign in a test
-account through noVNC (http://localhost:6080/vnc.html?autoconnect=1&resize=remote)
-rather than typing credentials yourself. The session then persists in the
-container's own keyring. It never touches the host's Keychain or data.
+`wd js` prints the value of an expression; code that isn't one runs as a
+function body, so end it with `return …`.
+
+`QUARK_E2E_SRC=<checkout>` tests another worktree. The container keeps the
+checkout it was created with: `up`, `sync` and `build` refuse a different one,
+and say how to switch (`down`, then `up` with the new `QUARK_E2E_SRC`). `status`
+shows the mounted checkout. After `quark-e2e.sh image`, `up` recreates the
+container on the new image; the state is in volumes and survives.
+
+Signing in is the user's job: if the app is on its login screen, ask them to
+sign in a test account through noVNC, at the `watch:` link
+`quark-e2e.sh status` prints (it carries the VNC password), rather than typing
+credentials yourself. The session then persists in the container's own
+keyring. It never touches the host's Keychain or data.
 
