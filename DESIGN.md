@@ -619,6 +619,17 @@ their phone to a login screen only a relaunch would clear. Two layers fix it:
 - Only a storage failure is `Unavailable`. A value that was read but is
   unusable — not UTF-8, or not a session's JSON (`secrets::ReadError::Corrupt`)
   — is `Invalid`: no retry would read it differently.
+- A session and key that read fine but whose SQLite store won't open are
+  `StoreUnavailable`, which wipes nothing either (`open_stored_session`). Since
+  matrix-sdk 0.20, `ClientBuilder::build` opens the stores and runs their
+  schema migrations (0.9 → 0.20 on the first launch after the upgrade), so a
+  failed migration, a SQLCipher, lock or I/O error, or a store key that doesn't
+  decrypt the store all fail there, and none of them says the data is bad.
+  Restoring the session onto the built client is sorted the same way, except
+  that a crypto store holding a different user's or device's Olm account
+  (`CryptoStoreError::MismatchedAccount`) is `Invalid`: the SDK will never open
+  it for this session. The login screen says nothing was deleted and that
+  signing in replaces the data; there is no automatic retry, on iOS included.
 
 What the extension cannot do is decline to show a notification. The only
 mechanism that can suppress a pushed notification is a server-side push rule

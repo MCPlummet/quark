@@ -371,7 +371,9 @@ pub async fn background_client(data_dir: &std::path::Path) -> Result<matrix_sdk:
                 &store_key,
             )
             .await?;
-            crate::matrix::client::restore_session_from_info(&client, &session).await?;
+            crate::matrix::client::restore_session_from_info(&client, &session)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok::<_, String>(client)
         })
         .await

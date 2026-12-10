@@ -214,16 +214,74 @@ pub async fn login_with_password(
     Ok(session)
 }
 
+/// Why a stored session could not be restored onto a client built over its
+/// store. The split decides whether the caller may throw the stored data away,
+/// which loses this device's Megolm and cross-signing keys for good, so only
+/// [`RestoreError::Unusable`] permits it.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// No retry will ever restore this session over this store: the stored
+    /// user ID doesn't parse, or the crypto store belongs to another account.
+    Unusable(String),
+    /// Anything else: store I/O, a lock, a value that failed to load. The
+    /// stored data may well be fine, so it must be left alone.
+    Failed(String),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unusable(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Sort a failed `Client::restore_session` into [`RestoreError`].
+///
+/// Restoring reads the state store (rooms, sync token, ignore list) and then
+/// builds the `OlmMachine` over the crypto store (matrix-sdk-base
+/// `BaseClient::activate` → `regenerate_olm`). Every failure in there is an
+/// error reading data that is present, except one: `OlmMachine::from_builder`
+/// (matrix-sdk-crypto `machine/mod.rs`) refuses a store whose Olm account has a
+/// different user or device ID with `CryptoStoreError::MismatchedAccount`. The
+/// SDK has no way to open such a store for this session, and the session has no
+/// other store, so that alone is `Unusable`. It reaches us as
+/// `Error::OlmError(OlmError::Store(..))`, because `regenerate_olm` wraps it
+/// with `OlmError::from` and matrix-sdk boxes the base error's `OlmError`
+/// variant as is; the bare `CryptoStoreError` arm covers the same error taking
+/// the other route.
+fn classify_restore_error(e: matrix_sdk::Error) -> RestoreError {
+    use matrix_sdk::encryption::{CryptoStoreError, OlmError};
+
+    let mismatched = match &e {
+        matrix_sdk::Error::OlmError(olm) => {
+            matches!(**olm, OlmError::Store(CryptoStoreError::MismatchedAccount { .. }))
+        }
+        matrix_sdk::Error::CryptoStoreError(store) => {
+            matches!(**store, CryptoStoreError::MismatchedAccount { .. })
+        }
+        _ => false,
+    };
+    let message = format!("Failed to restore session: {e}");
+    if mismatched {
+        RestoreError::Unusable(message)
+    } else {
+        RestoreError::Failed(message)
+    }
+}
+
 /// Restore a previous session from saved credentials.
 pub async fn restore_session_from_info(
     client: &Client,
     session: &SessionInfo,
-) -> Result<(), String> {
+) -> Result<(), RestoreError> {
     use matrix_sdk::authentication::matrix::MatrixSession;
     use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, UserId};
 
+    // ruma's client-side user ID check accepts historical IDs, so one that
+    // fails it was never a user ID a homeserver handed us.
     let user_id: OwnedUserId = UserId::parse(&session.user_id)
-        .map_err(|e| format!("Invalid user_id: {e}"))?;
+        .map_err(|e| RestoreError::Unusable(format!("Invalid user_id: {e}")))?;
     let device_id: OwnedDeviceId = session.device_id.as_str().into();
 
     let matrix_session = MatrixSession {
@@ -240,7 +298,7 @@ pub async fn restore_session_from_info(
     client
         .restore_session(matrix_session)
         .await
-        .map_err(|e| format!("Failed to restore session: {e}"))?;
+        .map_err(classify_restore_error)?;
 
     info!(user_id = %session.user_id, "Session restored successfully");
     Ok(())

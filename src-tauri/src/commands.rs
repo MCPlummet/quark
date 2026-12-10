@@ -238,9 +238,10 @@ pub async fn login(
 /// Outcome of a session-restore attempt. The discriminant tells the frontend
 /// whether it is safe to wipe local state: only `Invalid` means "the stored
 /// session is genuinely unusable, throw it away." `Unavailable` (a locked or
-/// unreachable keyring) must **not** trigger a wipe, or a transient lock at
-/// startup would destroy the encrypted SQLite crypto store on disk.
-#[derive(Serialize)]
+/// unreachable keyring) and `StoreUnavailable` (a store that won't open) must
+/// **not** trigger a wipe, or a transient failure at startup would destroy the
+/// encrypted SQLite crypto store on disk.
+#[derive(Debug, PartialEq, Serialize)]
 pub enum RestoreOutcome {
     /// A session was found and the client is now syncing.
     Restored,
@@ -249,9 +250,14 @@ pub enum RestoreOutcome {
     /// Secure storage is locked/unreachable — show login with the unlock
     /// guidance, but leave all local state untouched so a retry can recover.
     Unavailable,
+    /// The session and its key were read, but the local store they describe
+    /// could not be opened or restored from (a failed schema migration,
+    /// SQLCipher, lock or I/O error; see `open_stored_session`). Show login with
+    /// a "nothing was deleted" note and leave all local state untouched.
+    StoreUnavailable,
     /// A stored session existed but can't be used (missing key, corrupt stored
-    /// value, bad token, undecryptable store) — the frontend should
-    /// `clear_session` and show login.
+    /// value, a crypto store that belongs to another account) — the frontend
+    /// should `clear_session` and show login.
     Invalid,
 }
 
@@ -355,22 +361,10 @@ pub async fn restore_session(
         return Ok(RestoreOutcome::Invalid);
     }
 
-    let client = match crate::matrix::client::build_client(
-        &session.homeserver_url,
-        data_path.clone(),
-        &store_key,
-    )
-    .await
-    {
+    let client = match open_stored_session(&session, data_path.clone(), &store_key).await {
         Ok(c) => c,
-        Err(_) => return Ok(RestoreOutcome::Invalid),
+        Err(outcome) => return Ok(outcome),
     };
-    if crate::matrix::client::restore_session_from_info(&client, &session)
-        .await
-        .is_err()
-    {
-        return Ok(RestoreOutcome::Invalid);
-    }
 
     // Refresh the extension's copy on every restore, not just at login: nothing
     // else rewrites it, so a device that logged in once and has been restoring
@@ -397,6 +391,53 @@ pub async fn restore_session(
     settle_pending_pushers(client.clone(), paths.config_dir.clone(), app_handle.clone());
     crate::matrix::client::start_sync(client, Some(app_handle), &sync_state).await;
     Ok(RestoreOutcome::Restored)
+}
+
+/// Build a client over the stored data and restore the stored session onto it.
+/// The `Err` is the outcome to report, and it is `Invalid`, the one that has
+/// the frontend wipe everything, only when no retry could ever succeed.
+///
+/// A client that fails to *build* is never that. Since matrix-sdk 0.20,
+/// `ClientBuilder::build` opens the SQLite stores and runs their schema
+/// migrations, the 0.9 → 0.20 ones included on the first launch after the
+/// upgrade. SQLCipher, cross-process-lock and I/O errors surface there too, and
+/// so does a store key that doesn't decrypt the store. None of them means the
+/// data on disk is bad, and wiping it would cost this device's Megolm and
+/// cross-signing keys for good. So they report `StoreUnavailable` and leave
+/// everything in place; a fresh login is the user's call, and it wipes then.
+async fn open_stored_session(
+    session: &crate::matrix::client::SessionInfo,
+    data_path: std::path::PathBuf,
+    store_key: &str,
+) -> Result<Client, RestoreOutcome> {
+    use crate::matrix::client::RestoreError;
+
+    // Checked here, not left to `build_client`, so that only a stored value
+    // that can't be read is `Invalid` — matching a session whose JSON won't
+    // parse — and a build failure never is.
+    if let Err(e) = session.homeserver_url.parse::<url::Url>() {
+        tracing::warn!("Discarding the stored session: homeserver URL {e}");
+        return Err(RestoreOutcome::Invalid);
+    }
+
+    let client = crate::matrix::client::build_client(&session.homeserver_url, data_path, store_key)
+        .await
+        .map_err(|e| {
+            tracing::error!("Could not open the local store; leaving it in place: {e}");
+            RestoreOutcome::StoreUnavailable
+        })?;
+
+    match crate::matrix::client::restore_session_from_info(&client, session).await {
+        Ok(()) => Ok(client),
+        Err(RestoreError::Unusable(e)) => {
+            tracing::warn!("Discarding the stored session: {e}");
+            Err(RestoreOutcome::Invalid)
+        }
+        Err(RestoreError::Failed(e)) => {
+            tracing::error!("Could not restore the stored session; leaving it in place: {e}");
+            Err(RestoreOutcome::StoreUnavailable)
+        }
+    }
 }
 
 /// Start the background sync loop and register push-event handlers.
@@ -2833,6 +2874,104 @@ mod tests {
             assert!(!store_exists(dir.path()));
             // and it left everything else alone
             assert!(dir.path().join("config.toml").exists());
+        }
+    }
+
+    /// `open_stored_session` decides between `Invalid`, which has the frontend
+    /// wipe the store and with it this device's keys, and `StoreUnavailable`,
+    /// which leaves it. These run the real SDK over a real SQLite store.
+    mod stored_session {
+        use super::super::{open_stored_session, store_exists, RestoreOutcome};
+        use crate::matrix::client::{build_client, restore_session_from_info, SessionInfo};
+
+        const KEY: &str = "the-store-key";
+
+        fn session(homeserver: &str, device_id: &str) -> SessionInfo {
+            SessionInfo {
+                user_id: "@me:example.org".into(),
+                device_id: device_id.into(),
+                access_token: "token".into(),
+                homeserver_url: homeserver.into(),
+            }
+        }
+
+        /// A store on disk holding `device_id`'s Olm account, as a login leaves it.
+        async fn make_store(dir: &std::path::Path, homeserver: &str, device_id: &str) {
+            let client = build_client(homeserver, dir.to_path_buf(), KEY).await.expect("build");
+            restore_session_from_info(&client, &session(homeserver, device_id))
+                .await
+                .expect("first restore creates the account");
+        }
+
+        #[tokio::test]
+        async fn the_session_restores_over_its_own_store() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn a_store_key_that_doesnt_decrypt_the_store_leaves_it_in_place() {
+            // What used to be `Invalid` and wiped. A build failure says nothing
+            // about the data, so it is never grounds to throw the keys away.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), "not-the-key")
+                    .await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::StoreUnavailable));
+            assert!(store_exists(dir.path()));
+        }
+
+        #[tokio::test]
+        async fn a_store_that_cant_be_opened_at_all_is_left_alone() {
+            // An I/O failure: the data directory is a file.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let not_a_dir = dir.path().join("data");
+            std::fs::write(&not_a_dir, b"x").unwrap();
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), not_a_dir.clone(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::StoreUnavailable));
+            assert!(not_a_dir.is_file());
+        }
+
+        #[tokio::test]
+        async fn a_crypto_store_of_another_device_is_invalid() {
+            // The SDK refuses it (`CryptoStoreError::MismatchedAccount`) and
+            // this session has no other store, so nothing can ever restore it.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEB"), dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
+        }
+
+        #[tokio::test]
+        async fn a_stored_homeserver_url_that_doesnt_parse_is_invalid() {
+            let dir = tempfile::tempdir().unwrap();
+            let opened =
+                open_stored_session(&session("not a url", "DEVICEA"), dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
+        }
+
+        #[tokio::test]
+        async fn a_stored_user_id_that_doesnt_parse_is_invalid() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut bad = session(&server.uri(), "DEVICEA");
+            bad.user_id = "me".into();
+            let opened = open_stored_session(&bad, dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
         }
     }
 
