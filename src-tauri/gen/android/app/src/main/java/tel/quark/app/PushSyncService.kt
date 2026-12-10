@@ -129,6 +129,7 @@ class PushSyncService : Service() {
         val result = PushNative.handle(applicationContext, payload)
         PushNotifier.post(applicationContext, result.specs)
         result.dismiss.forEach { PushNotifier.cancelRoom(applicationContext, it) }
+        PushNotifier.cancelNotifications(applicationContext, result.dismissIds)
       } catch (e: Throwable) {
         Log.e(TAG, "Push handling failed", e)
       } finally {

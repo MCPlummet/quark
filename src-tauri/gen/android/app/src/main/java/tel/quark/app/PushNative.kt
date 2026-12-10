@@ -26,7 +26,7 @@ object PushNative {
    * Shared rather than rebuilt at each `return`, so the "we could not even ask
    * Rust" paths cannot drift apart from one another.
    */
-  private val NOTHING = PushResult(emptyList(), emptyList())
+  private val NOTHING = PushResult(emptyList(), emptyList(), emptyList())
 
   /**
    * `TauriActivity` loads the library on the warm path, but a push can wake a
@@ -55,14 +55,14 @@ object PushNative {
 
     // What is on screen, for a counts push that names no room: Synapse's
     // "read elsewhere" push carries only the account-wide count, so Rust can
-    // only answer it against the rooms the shade is actually showing.
-    val liveRooms = JSONArray(PushNotifier.liveRooms(context)).toString()
+    // only answer it against the notifications the shade is actually showing.
+    val live = PushNotifier.liveNotifications(context).toString()
 
     // Rust resolves the store, the session and notifications.toml under this
     // one path: Tauri's app_data_dir() and app_config_dir() both resolve to
     // Context.dataDir on Android.
     val json = try {
-      nativeHandlePush(payload, context.dataDir.absolutePath, liveRooms)
+      nativeHandlePush(payload, context.dataDir.absolutePath, live)
     } catch (e: Throwable) {
       Log.e(TAG, "Push handler failed", e)
       null
@@ -76,6 +76,7 @@ object PushNative {
       PushResult(
         specs = parseSpecs(result.optJSONArray("specs")),
         dismiss = parseDismiss(result.optJSONArray("dismiss")),
+        dismissIds = parseDismissIds(result.optJSONArray("dismissIds")),
       )
     } catch (e: Throwable) {
       Log.e(TAG, "Unreadable push result", e)
@@ -144,6 +145,21 @@ object PushNative {
   }
 
   /**
+   * Single notifications, by id, the push says are already read elsewhere.
+   * Absent means none, as for [parseDismiss]; an entry that is not a number is
+   * skipped rather than read as 0, which is a valid notification id.
+   */
+  private fun parseDismissIds(array: JSONArray?): List<Int> {
+    if (array == null) return emptyList()
+    val ids = ArrayList<Int>(array.length())
+    for (i in 0 until array.length()) {
+      val id = array.opt(i) as? Number ?: continue
+      ids.add(id.toInt())
+    }
+    return ids
+  }
+
+  /**
    * Render a notification from a synthetic event — no session, no network.
    *
    * Present only in debug builds (the Rust symbol is gated on
@@ -169,6 +185,7 @@ object PushNative {
       PushResult(
         specs = parseSpecs(result.optJSONArray("specs")),
         dismiss = parseDismiss(result.optJSONArray("dismiss")),
+        dismissIds = parseDismissIds(result.optJSONArray("dismissIds")),
       )
     } catch (e: Throwable) {
       Log.e(TAG, "Unreadable self-test result", e)
@@ -200,7 +217,7 @@ object PushNative {
       ?.let { Log.w(TAG, "Push $what: $it") }
   }
 
-  private external fun nativeHandlePush(payload: String, dataDir: String, liveRooms: String): String?
+  private external fun nativeHandlePush(payload: String, dataDir: String, live: String): String?
 
   private external fun nativeInstall(context: Context)
 
@@ -218,10 +235,12 @@ object PushNative {
  * A push is not always something to add. A counts-only payload naming a room is
  * the homeserver saying the user read that room on another device, and Rust
  * answers it with a dismissal instead of a sync — so a single call has to be
- * able to return notifications, dismissals, or neither. `dismiss` is absent
- * from the wire whenever it is empty, which is nearly always.
+ * able to return notifications, dismissals, or neither. A dismissal names a
+ * whole room (`dismiss`) or, when a push that names no room was checked against
+ * the homeserver, single notifications by id (`dismissIds`). Both are absent
+ * from the wire whenever they are empty, which is nearly always.
  */
-data class PushResult(val specs: List<PushSpec>, val dismiss: List<String>)
+data class PushResult(val specs: List<PushSpec>, val dismiss: List<String>, val dismissIds: List<Int>)
 
 /**
  * A rendered notification, decided entirely on the Rust side by the same

@@ -20,17 +20,21 @@ use jni::sys::jstring;
 use jni::JNIEnv;
 
 /// What `nativeHandlePush` hands back. Kotlin posts `specs`, takes down the
-/// notifications for every room in `dismiss`, and logs `error`; all three being
-/// empty/absent is the ordinary "nothing to do" outcome.
+/// notifications for every room in `dismiss` and each notification in
+/// `dismissIds`, and logs `error`; all of them being empty/absent is the
+/// ordinary "nothing to do" outcome.
 ///
-/// `dismiss` is omitted rather than sent empty, which is the common case — the
-/// Kotlin side reads it with `optJSONArray` and treats absent as none.
+/// The dismissal lists are omitted rather than sent empty, which is the common
+/// case — the Kotlin side reads them with `optJSONArray` and treats absent as
+/// none.
 #[derive(serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PushResult {
     specs: Vec<crate::notify::NotificationSpec>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dismiss: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dismiss_ids: Vec<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -52,10 +56,10 @@ impl PushResult {
 /// singleton — so the symbol is this plain name. A `companion object` would
 /// mangle it to `…_00024Companion_…` and fail at call time, not at build time.
 ///
-/// `live_rooms` is a JSON array of the group keys of the notifications on
-/// screen (`PushNotifier.liveRooms`): what a counts push that names no room is
-/// answered against. Unreadable, it counts as none — that only ever means
-/// dismissing less.
+/// `live` is a JSON array of the message notifications on screen, each
+/// `{"id": …, "room": …}` (`PushNotifier.liveNotifications`): what a counts
+/// push that names no room is answered against. Unreadable, it counts as none —
+/// that only ever means dismissing less.
 ///
 /// Returns a JSON `PushResult` string. Errors travel in the payload rather than
 /// as a Java exception because the caller is a short-lived service with nothing
@@ -66,7 +70,7 @@ pub extern "system" fn Java_tel_quark_app_PushNative_nativeHandlePush<'local>(
     _this: JObject<'local>,
     payload: JString<'local>,
     data_dir: JString<'local>,
-    live_rooms: JString<'local>,
+    live: JString<'local>,
 ) -> jstring {
     init_logging();
 
@@ -82,13 +86,13 @@ pub extern "system" fn Java_tel_quark_app_PushNative_nativeHandlePush<'local>(
             .get_string(&data_dir)
             .map_err(|e| format!("Unreadable data dir: {e}"))?
             .into();
-        let live_rooms = env
-            .get_string(&live_rooms)
+        let live = env
+            .get_string(&live)
             .ok()
             .map(String::from)
-            .map(|json| parse_live_rooms(&json))
+            .map(|json| parse_live_notifications(&json))
             .unwrap_or_default();
-        Ok::<_, String>(handle_push(&payload, std::path::Path::new(&data_dir), &live_rooms))
+        Ok::<_, String>(handle_push(&payload, std::path::Path::new(&data_dir), &live))
     }));
 
     let result = match result {
@@ -237,7 +241,11 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 /// the app *is* running, this is called from a Kotlin service thread rather than
 /// a tokio worker, so blocking on it is safe. Two worker threads: the work is
 /// one sync, and a woken phone should not pay for a thread per core.
-fn handle_push(payload: &str, data_dir: &std::path::Path, live_rooms: &[String]) -> PushResult {
+fn handle_push(
+    payload: &str,
+    data_dir: &std::path::Path,
+    live: &[crate::push_wake::LiveNotification],
+) -> PushResult {
     let wake = match crate::push_wake::parse_wake(payload) {
         Ok(wake) => wake,
         Err(e) => return PushResult::failed(e),
@@ -252,17 +260,22 @@ fn handle_push(payload: &str, data_dir: &std::path::Path, live_rooms: &[String])
         Err(e) => return PushResult::failed(format!("Could not start a runtime: {e}")),
     };
 
-    match runtime.block_on(scoped(crate::push_wake::run_wake(data_dir, &wake, live_rooms))) {
+    match runtime.block_on(scoped(crate::push_wake::run_wake(data_dir, &wake, live))) {
         Ok(outcome) => {
-            PushResult { specs: outcome.specs, dismiss: outcome.dismiss, error: None }
+            PushResult {
+                specs: outcome.specs,
+                dismiss: outcome.dismiss,
+                dismiss_ids: outcome.dismiss_ids,
+                error: None,
+            }
         }
         Err(e) => PushResult::failed(e),
     }
 }
 
-/// The group keys Kotlin reported as on screen. Malformed input is logged and
-/// read as none, so it can only make a wake dismiss less.
-fn parse_live_rooms(json: &str) -> Vec<String> {
+/// The notifications Kotlin reported as on screen. Malformed input is logged
+/// and read as none, so it can only make a wake dismiss less.
+fn parse_live_notifications(json: &str) -> Vec<crate::push_wake::LiveNotification> {
     serde_json::from_str(json).unwrap_or_else(|e| {
         tracing::warn!("Unreadable list of live notifications ({e}); treating it as empty");
         Vec::new()
@@ -463,12 +476,31 @@ pub fn init_logging() {}
 
 #[cfg(test)]
 mod tests {
-    use super::parse_live_rooms;
+    use super::{parse_live_notifications, PushResult};
+    use crate::push_wake::LiveNotification;
 
     #[test]
-    fn live_rooms_arrive_as_a_json_array_and_garbage_reads_as_none() {
-        assert_eq!(parse_live_rooms(r#"["!a:x","!b:x"]"#), vec!["!a:x".to_owned(), "!b:x".to_owned()]);
-        assert_eq!(parse_live_rooms("[]"), Vec::<String>::new());
-        assert_eq!(parse_live_rooms("not json"), Vec::<String>::new());
+    fn live_notifications_arrive_as_a_json_array_and_garbage_reads_as_none() {
+        assert_eq!(
+            parse_live_notifications(r#"[{"id":-12,"room":"!a:x"},{"id":7,"room":"!b:x"}]"#),
+            vec![
+                LiveNotification { id: -12, room: "!a:x".to_owned() },
+                LiveNotification { id: 7, room: "!b:x".to_owned() },
+            ]
+        );
+        assert!(parse_live_notifications("[]").is_empty());
+        assert!(parse_live_notifications("not json").is_empty());
+        // The old wire shape, a bare list of room ids, is not mistaken for one.
+        assert!(parse_live_notifications(r#"["!a:x"]"#).is_empty());
+    }
+
+    #[test]
+    fn dismissed_ids_cross_to_kotlin_under_the_name_it_reads() {
+        let result = PushResult { dismiss_ids: vec![-5, 9], ..Default::default() };
+        let json = serde_json::to_value(&result).expect("serializes");
+        assert_eq!(json["dismissIds"], serde_json::json!([-5, 9]));
+        assert!(json.get("dismiss").is_none(), "empty lists stay off the wire");
+        let json = serde_json::to_value(PushResult::default()).expect("serializes");
+        assert!(json.get("dismissIds").is_none());
     }
 }

@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -117,25 +118,72 @@ object PushNotifier {
   }
 
   /**
-   * The rooms with notifications on screen, by their group key (the room id).
+   * The message notifications on screen, as `[{"id": …, "room": …}]`.
    *
-   * Asked of the OS for the same reason [cancelRoom] does: after a cold start
-   * nothing else knows. Anything not grouped under a room id — the push
-   * service's own foreground notice — is left out. Never throws; a failure
-   * reads as "nothing on screen", which can only make a wake dismiss less.
+   * A message notification's id is the FNV-1a hash of its event id
+   * (`notify::stable_id`), which is what lets Rust match it against the events
+   * the homeserver says are read. Asked of the OS for the same reason
+   * [cancelRoom] does: after a cold start nothing else knows. Group summaries
+   * stand for a room rather than an event, and anything not grouped under a
+   * room id — the push service's own foreground notice — is no message at
+   * all; both are left out. Never throws; a failure reads as "nothing on
+   * screen", which can only make a wake dismiss less.
    */
-  fun liveRooms(context: Context): List<String> {
+  fun liveNotifications(context: Context): JSONArray {
     val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    return try {
-      manager.activeNotifications
-        .mapNotNull { it.notification?.group }
-        .filter { it.startsWith("!") }
-        .distinct()
+    val live = JSONArray()
+    try {
+      for (active in manager.activeNotifications) {
+        val group = active.notification?.group ?: continue
+        if (!group.startsWith("!") || isSummary(active)) continue
+        live.put(JSONObject().put("id", active.id).put("room", group))
+      }
     } catch (e: Throwable) {
       Log.w(TAG, "Could not list live notifications", e)
-      emptyList()
+      return JSONArray()
+    }
+    return live
+  }
+
+  /**
+   * Dismiss single message notifications by id, and the summary of any room
+   * left with no messages under it — on its own it would be a "2 new
+   * messages" row standing for nothing.
+   *
+   * Works from one snapshot taken before cancelling: a cancel reaches the
+   * system asynchronously, so a second look could still count the messages
+   * just taken down and keep the summary up.
+   */
+  fun cancelNotifications(context: Context, ids: List<Int>) {
+    if (ids.isEmpty()) return
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    try {
+      val wanted = ids.toSet()
+      val snapshot = manager.activeNotifications
+      val emptied = HashSet<String>()
+      for (active in snapshot) {
+        val group = active.notification?.group ?: continue
+        if (active.id !in wanted || isSummary(active)) continue
+        manager.cancel(active.id)
+        emptied.add(group)
+      }
+      emptied.removeAll { group ->
+        snapshot.any { it.notification?.group == group && !isSummary(it) && it.id !in wanted }
+      }
+      for (active in snapshot) {
+        val group = active.notification?.group ?: continue
+        if (isSummary(active) && emptied.contains(group)) {
+          manager.cancel(active.id)
+        }
+      }
+      Log.i(TAG, "Dismissed ${ids.size} notification(s) read elsewhere")
+    } catch (e: Throwable) {
+      Log.w(TAG, "Failed to dismiss notifications read elsewhere", e)
     }
   }
+
+  private fun isSummary(active: android.service.notification.StatusBarNotification): Boolean =
+    ((active.notification?.flags ?: 0) and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
 
   /**
    * Dismiss every notification belonging to a room.
