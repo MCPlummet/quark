@@ -4,6 +4,11 @@
 set -euo pipefail
 
 chown quark:quark /work /home/quark
+
+# /run lives on the container's own disk, which survives a stop and start:
+# clear the last run's bus socket, keyring control sockets, WebDriver session
+# id and ready marker, so nothing can mistake them for this run's.
+rm -rf /run/e2e
 install -d -o quark -g quark -m 0755 /run/e2e
 install -d -o quark -g quark -m 0700 /run/e2e/xdg
 

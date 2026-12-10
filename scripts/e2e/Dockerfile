@@ -37,12 +37,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git rsync xz-utils procps \
     && rm -rf /var/lib/apt/lists/*
 
-# Harness: a VNC X server (the virtual display, viewable through noVNC), a
-# small window manager so GTK focus behaves, WebKit's WebDriver, a private
-# session bus with gnome-keyring as the Secret Service the `keyring` crate
-# stores the Matrix session in, and fonts so text and emoji render.
+# Harness: a VNC X server (the virtual display, viewable through noVNC) and
+# vncpasswd for its password file, a small window manager so GTK focus
+# behaves, WebKit's WebDriver, a private session bus with gnome-keyring as the
+# Secret Service the `keyring` crate stores the Matrix session in, and fonts
+# so text and emoji render.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        tigervnc-standalone-server \
+        tigervnc-standalone-server tigervnc-tools \
         openbox \
         novnc websockify \
         webkit2gtk-driver \
@@ -104,7 +105,8 @@ ENV HOME=/home/quark \
     WEBKIT_DISABLE_DMABUF_RENDERER=1 \
     LIBGL_ALWAYS_SOFTWARE=1
 
-# noVNC. WebDriver (tauri-driver, 4444) stays inside: wd.mjs runs in here too.
+# noVNC (password-protected; see session.sh). WebDriver (tauri-driver, 4444)
+# listens on 127.0.0.1 only: wd.mjs runs in here too.
 EXPOSE 6080
 
 ENTRYPOINT ["/opt/e2e/entrypoint.sh"]
