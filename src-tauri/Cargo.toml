@@ -134,6 +134,11 @@ core-foundation-sys = "0.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
+# Plain SQLite, for reading an event cache's schema version before the SDK opens
+# it (`matrix::client::discard_event_cache_the_upgrade_empties`). The same
+# rusqlite as matrix-sdk-sqlite's, so Cargo unifies them into its bundled
+# libsqlite3-sys; no SQLCipher here, for the reason given above.
+rusqlite = "0.41"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Mozilla's root store as DER certificates, which matrix-sdk's HTTP client
 # trusts on Android in place of rustls-platform-verifier (`matrix::client::
