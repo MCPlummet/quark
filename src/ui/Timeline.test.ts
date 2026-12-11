@@ -472,6 +472,22 @@ describe("Timeline", () => {
         expect(card()?.style.display).toBe("none");
       });
 
+      // With read receipts off no receipt pass runs to catch these.
+      it("closes the card when the hovered message is redacted", async () => {
+        chip("👍").dispatchEvent(new MouseEvent("mouseenter"));
+        expect(card()?.style.display).toBe("block");
+        timeline.removeMessage("e1");
+        await flush();
+        expect(card()?.style.display).toBe("none");
+      });
+
+      it("closes the card when the timeline is rebuilt under it", async () => {
+        chip("👍").dispatchEvent(new MouseEvent("mouseenter"));
+        timeline.setMessages([makeMsg({ id: "e9" })]);
+        await flush();
+        expect(card()?.style.display).toBe("none");
+      });
+
       it("stays open across a receipt pass the chip survives", async () => {
         timeline.setReadReceipts([{ userId: "@bob:x", eventId: "e1", ts: null }]);
         await flush();

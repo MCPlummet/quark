@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { asQuote, composeMenuHandlers, escapeMarkdown, labelQuery } from "./compose_menu.js";
+import { asQuote, composeMenuHandlers, labelQuery } from "./compose_menu.js";
 import { buildMenu } from "./context_menus.js";
 import type { AvailabilityContext } from "./registry.js";
 import { AppState } from "./state.js";
@@ -43,15 +43,6 @@ describe("compose menu text helpers", () => {
 
   it("asQuote prefixes every line", () => {
     expect(asQuote("one\ntwo")).toBe("> one\n> two");
-  });
-
-  it("escapeMarkdown neutralises inline emphasis and block markers", () => {
-    expect(escapeMarkdown("**bold** and `code`")).toBe("\\*\\*bold\\*\\* and \\`code\\`");
-    expect(escapeMarkdown("- item\n> quote")).toBe("\\- item\n\\> quote");
-  });
-
-  it("escapeMarkdown leaves ordinary prose alone", () => {
-    expect(escapeMarkdown("rooms hydrate in 400ms")).toBe("rooms hydrate in 400ms");
   });
 });
 
@@ -108,6 +99,19 @@ describe("compose menu", () => {
     // `*text*` and `**text**` both end in a `*` per side — italic must not lie.
     expect(active("I")).toBe(false);
     expect(active("S")).toBe(false);
+  });
+
+  it("adds italic to bold text, and takes it off again, without touching the bold", () => {
+    select("the **branch** is", 6, 12);
+    const italic = () => chipRow(menu())!.chips.find((c) => c.label === "I")!;
+    const lit = () => { const a = italic().active; return typeof a === "function" ? a() : !!a; };
+
+    expect(lit()).toBe(false);
+    italic().action();
+    expect(input.getValue()).toBe("the ***branch*** is");
+    expect(lit()).toBe(true);
+    italic().action();
+    expect(input.getValue()).toBe("the **branch** is");
   });
 
   it("applies and re-applies formatting through the chip action", () => {

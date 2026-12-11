@@ -1162,6 +1162,52 @@ describe("Input", () => {
       expect(input.getValue()).toBe("the branch is green");
     });
 
+    // `*` doubled is bold, so italic counts the run of `*` around the text.
+    describe("italic beside bold", () => {
+      const italic = { parity: true };
+
+      it("adds italic to bold text instead of stripping the bold", () => {
+        select("the **branch** is", 6, 12);
+        expect(input.isSelectionWrapped("*", "*", italic)).toBe(false);
+        input.toggleWrap("*", "*", italic);
+        expect(input.getValue()).toBe("the ***branch*** is");
+        expect(input.getSelectedText()).toBe("branch");
+      });
+
+      it("takes italic off bold-italic text and leaves it bold", () => {
+        select("the ***branch*** is", 7, 13);
+        expect(input.isSelectionWrapped("*", "*", italic)).toBe(true);
+        input.toggleWrap("*", "*", italic);
+        expect(input.getValue()).toBe("the **branch** is");
+        expect(input.getSelectedText()).toBe("branch");
+      });
+
+      it("counts markers inside the selection the same way", () => {
+        select("**branch**", 0, 10);
+        expect(input.isSelectionWrapped("*", "*", italic)).toBe(false);
+        input.toggleWrap("*", "*", italic);
+        expect(input.getValue()).toBe("***branch***");
+
+        select("*branch*", 0, 8);
+        expect(input.isSelectionWrapped("*", "*", italic)).toBe(true);
+        input.toggleWrap("*", "*", italic);
+        expect(input.getValue()).toBe("branch");
+      });
+
+      it("still toggles plain italic", () => {
+        select("an *aside* here", 4, 9);
+        expect(input.isSelectionWrapped("*", "*", italic)).toBe(true);
+        input.toggleWrap("*", "*", italic);
+        expect(input.getValue()).toBe("an aside here");
+      });
+
+      it("leaves bold's own toggle unchanged on bold-italic text", () => {
+        select("***branch***", 3, 9);
+        input.toggleWrap("**");
+        expect(input.getValue()).toBe("*branch*");
+      });
+    });
+
     it("reports the caret-adjacent markers, not just the selected ones", () => {
       select("a ||spoiler|| b", 4, 11);
       expect(input.isSelectionWrapped("||")).toBe(true);

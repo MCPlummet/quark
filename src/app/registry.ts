@@ -614,14 +614,6 @@ const ACTION_LITERALS = [
     parityExempt: EDITING_EXEMPT,
   },
   {
-    id: "paste-plain",
-    description: "Paste with markdown escaped",
-    requires: ["room"],
-    menus: [{ surface: "compose", label: "Paste as plain text", group: 2, order: 4, hint: "Ctrl-Shift-v" }],
-    palette: false,
-    parityExempt: EDITING_EXEMPT,
-  },
-  {
     id: "attach-file",
     description: "Attach a file",
     requires: ["room"],

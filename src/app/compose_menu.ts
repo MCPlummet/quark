@@ -17,13 +17,14 @@ import { AppState } from "./state.js";
 const QUERY_LABEL_MAX = 28;
 
 /**
- * Markdown markers per formatting action. `excludes` guards the
- * single-character markers: `*text*` and `**text**` both end in a `*` on each
- * side, so the italic chip must not light up on bold text.
+ * Markdown markers per formatting action. `parity` marks italic's `*`, which
+ * doubled is bold: `*text*` and `**text**` both have a `*` on each side, so
+ * italic is on only when the run of `*` around the text is odd (see
+ * `Input.isSelectionWrapped`). Without it, the italic toggle stripped bold.
  */
-export const FORMAT_MARKERS: Readonly<Record<string, { marker: string; excludes?: string }>> = {
+export const FORMAT_MARKERS: Readonly<Record<string, { marker: string; parity?: boolean }>> = {
   "format-bold": { marker: "**" },
-  "format-italic": { marker: "*", excludes: "**" },
+  "format-italic": { marker: "*", parity: true },
   "format-underline": { marker: "__" },
   "format-strikethrough": { marker: "~~" },
   "format-spoiler": { marker: "||" },
@@ -41,17 +42,6 @@ export function labelQuery(text: string): string {
 /** Prefix every line with a markdown quote marker. */
 export function asQuote(text: string): string {
   return text.split("\n").map((line) => `> ${line}`).join("\n");
-}
-
-/**
- * Escape the markdown a pasted string would otherwise be parsed as. Backs
- * "Paste as plain text": the same characters, but arriving literally instead
- * of turning half the paste into emphasis.
- */
-export function escapeMarkdown(text: string): string {
-  return text
-    .replace(/([\\`*_~|])/g, "\\$1")
-    .replace(/^([>#\-+])/gm, "\\$1");
 }
 
 export function copyToClipboard(text: string, toast: string): void {
@@ -115,11 +105,10 @@ export function composeMenuHandlers(input: Input): MenuHandlers {
   // Formatting only makes sense against a selection — with a collapsed caret
   // every toggle would just drop an empty marker pair into the draft.
   if (hasSelection) {
-    for (const [id, { marker, excludes }] of Object.entries(FORMAT_MARKERS)) {
+    for (const [id, { marker, parity }] of Object.entries(FORMAT_MARKERS)) {
       handlers[id] = {
-        action: () => input.toggleWrap(marker),
-        active: () =>
-          input.isSelectionWrapped(marker) && !(excludes && input.isSelectionWrapped(excludes)),
+        action: () => input.toggleWrap(marker, marker, { parity }),
+        active: () => input.isSelectionWrapped(marker, marker, { parity }),
       };
     }
     handlers["search-web"] = searchWebRow(selection);
@@ -138,12 +127,6 @@ export function composeMenuHandlers(input: Input): MenuHandlers {
     action: () => copyToClipboard(input.getSelectedText(), "Copied"),
   };
   handlers["paste"] = () => void input.pasteFromClipboard();
-  handlers["paste-plain"] = () => {
-    void navigator.clipboard.readText().then(
-      (text) => { if (text) input.replaceSelection(escapeMarkdown(text)); },
-      () => showToast("Clipboard unavailable"),
-    );
-  };
 
   handlers["open-emoji-picker"] = () => openEmojiPicker();
   handlers["open-gif-picker"] = () => openGifPicker();

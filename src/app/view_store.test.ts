@@ -161,6 +161,27 @@ describe("view_store", () => {
     expect(visibleViews().map((x) => x.id).slice(0, 2)).toEqual([v.id, HOME_VIEW_ID]);
   });
 
+  it("writes back what a newer build stored along with a change", async () => {
+    server = stored = { version: 1, layout: "x", views: [{ id: "__future__", label: "Later" }, { id: HOME_VIEW_ID, label: "Home", colour: 1 }] };
+    await prepareViews();
+    await setViewHidden(ALL_VIEW_ID, true);
+    const written = server as { layout: unknown; views: Record<string, unknown>[] };
+    expect(written.layout).toBe("x");
+    expect(written.views.slice(0, 2)).toMatchObject([{ id: "__future__", label: "Later" }, { id: HOME_VIEW_ID, colour: 1 }]);
+    expect(written.views.find((v) => v.id === ALL_VIEW_ID)).toMatchObject({ hidden: true });
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("won't change a set saved with a newer schema version", async () => {
+    const newer = { version: 2, views: [{ id: HOME_VIEW_ID, label: "Home" }] };
+    server = stored = newer;
+    await prepareViews();
+    await setViewHidden(ALL_VIEW_ID, true);
+    expect(ipc.setRoomViews).not.toHaveBeenCalled();
+    expect(server).toBe(newer);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("newer version of Quark"));
+  });
+
   it("lands on the first visible tab, or All Rooms when every tab is hidden", async () => {
     expect(defaultViewId()).toBe(HOME_VIEW_ID);
     for (const id of ids()) await setViewHidden(id, true);

@@ -38,6 +38,7 @@ on:
     paths:
       - "pnpm-lock.yaml"
       - "package.json"
+      - "pnpm-workspace.yaml"
       - "nix/**"
       - "flake.nix"
       - "flake.lock"
@@ -47,6 +48,7 @@ on:
     paths:
       - "pnpm-lock.yaml"
       - "package.json"
+      - "pnpm-workspace.yaml"
       - "nix/**"
       - "flake.nix"
       - "flake.lock"

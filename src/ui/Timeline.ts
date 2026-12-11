@@ -1182,6 +1182,15 @@ export class Timeline {
       this._userCard.showReaction(e.target as HTMLElement, reaction);
     });
     this._listEl.addEventListener("quark:reaction-unhover", () => this._userCard.hide());
+    // A removed chip or cluster never gets mouseleave. The explicit checks in
+    // the reaction and receipt passes cover those passes; this covers every
+    // other removal (a redaction, a full re-render on room switch), including
+    // with read receipts off, when the receipt pass doesn't run. As in
+    // ThreadView, the check per batch is a single isConnected.
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver(() => this._userCard.closeIfDetached())
+        .observe(this._listEl, { childList: true, subtree: true });
+    }
 
     // Clicking inside the timeline notifies panels.ts so that activePanel is
     // updated to "timeline". This ensures keyboard navigation (j/k) works

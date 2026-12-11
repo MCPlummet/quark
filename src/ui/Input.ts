@@ -946,8 +946,14 @@ export class Input {
   /**
    * Whether the selection already sits inside the given markdown markers, so
    * the formatting toggle can render as applied and un-apply on the next press.
+   *
+   * `parity` is for a one-character marker whose double is another marker
+   * (`*` italic, `**` bold): the run of that character around the selection
+   * counts, and the marker is on when the run is odd — `*x*` and `***x***`
+   * are italic, `**x**` is not.
    */
-  isSelectionWrapped(marker: string, closing: string = marker): boolean {
+  isSelectionWrapped(marker: string, closing: string = marker, opts: { parity?: boolean } = {}): boolean {
+    if (opts.parity) return this._wrappingRun(marker) % 2 === 1;
     const { start, end } = this.getSelectionRange();
     const value = this._fieldEl.value;
     // Either the markers surround the selection, or they're inside it.
@@ -969,8 +975,8 @@ export class Input {
    * are. Backs the context menu's formatting chips and the format-* bindings,
    * so pressing Ctrl+B twice leaves the text as it started.
    */
-  toggleWrap(marker: string, closing: string = marker): void {
-    if (!this.isSelectionWrapped(marker, closing)) {
+  toggleWrap(marker: string, closing: string = marker, opts: { parity?: boolean } = {}): void {
+    if (!this.isSelectionWrapped(marker, closing, opts)) {
       this.wrapSelection(marker, closing);
       return;
     }
@@ -980,10 +986,12 @@ export class Input {
     let { start, end } = this.getSelectionRange();
 
     // Normalise "markers inside the selection" to "markers around it" so both
-    // shapes unwrap through one code path.
+    // shapes unwrap through one code path. With `parity`, `_wrappingRun` says
+    // which shape it counted.
     if (
-      value.slice(start, end).startsWith(marker) &&
-      value.slice(start, end).endsWith(closing)
+      opts.parity
+        ? this._runInsideSelection(marker) > 0
+        : value.slice(start, end).startsWith(marker) && value.slice(start, end).endsWith(closing)
     ) {
       start += marker.length;
       end -= closing.length;
@@ -998,6 +1006,36 @@ export class Input {
     field.setSelectionRange(innerStart, innerStart + inner.length);
     field.dispatchEvent(new Event("input", { bubbles: true }));
     this._autoGrow();
+  }
+
+  /**
+   * How many of the one-character `ch` wrap the selection: the shorter of the
+   * runs just inside its ends when it starts and ends with `ch` (and holds
+   * more than `ch`), else the shorter of the runs just outside them.
+   */
+  private _wrappingRun(ch: string): number {
+    return this._runInsideSelection(ch) || this._runOutsideSelection(ch);
+  }
+
+  private _runInsideSelection(ch: string): number {
+    const { start, end } = this.getSelectionRange();
+    const value = this._fieldEl.value;
+    let lead = 0;
+    while (start + lead < end && value[start + lead] === ch) lead++;
+    if (lead === 0 || lead === end - start) return 0;
+    let trail = 0;
+    while (end - 1 - trail >= start && value[end - 1 - trail] === ch) trail++;
+    return Math.min(lead, trail);
+  }
+
+  private _runOutsideSelection(ch: string): number {
+    const { start, end } = this.getSelectionRange();
+    const value = this._fieldEl.value;
+    let before = 0;
+    while (start - 1 - before >= 0 && value[start - 1 - before] === ch) before++;
+    let after = 0;
+    while (end + after < value.length && value[end + after] === ch) after++;
+    return Math.min(before, after);
   }
 
   /**

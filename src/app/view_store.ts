@@ -17,6 +17,10 @@
 // homeserver itself: the sync store can be behind it, as on a new device
 // before its first sync. If that read fails, the change is refused rather than
 // written over tabs this device hasn't seen.
+//
+// A newer build may have stored keys and entries this one can't read; they are
+// kept and written back with every change (`RetainedViews`). A set stored with
+// a higher schema version than this build writes isn't changed at all.
 
 import { AppState } from "./state.js";
 import {
@@ -24,8 +28,11 @@ import {
   builtinView,
   cloneView,
   isBuiltinView,
-  parseViews,
+  NO_RETAINED,
+  parseStoredViews,
   serializeViews,
+  VIEWS_VERSION,
+  type RetainedViews,
   stripOrder,
   type RoomView,
   type ViewContext,
@@ -76,6 +83,8 @@ let _serverReadDone = false;
 let _serverReadError = "";
 /** Whether a stored set has been seen this session (from the store or the server). */
 let _seenStored = false;
+/** What the set last shown holds that this build can't read, for writing back. */
+let _retained: RetainedViews = NO_RETAINED;
 
 /**
  * Swap the backend and error reporting, and start a fresh session's state.
@@ -90,6 +99,7 @@ export function initViewStore(ipc: ViewStoreIpc, onError: (message: string) => v
   _serverReadDone = false;
   _serverReadError = "";
   _seenStored = false;
+  _retained = NO_RETAINED;
   _now = now ?? (() => Date.now());
 }
 
@@ -121,7 +131,8 @@ export function viewContext(): ViewContext {
 /** Show a set read from the store or the server, if it differs. */
 function show(content: unknown): void {
   if (content !== null && content !== undefined) _seenStored = true;
-  const next = parseViews(content);
+  const { views: next, retained } = parseStoredViews(content);
+  _retained = retained;
   if (JSON.stringify(next) !== JSON.stringify(allViews())) AppState.set("roomViews", next);
 }
 
@@ -191,6 +202,11 @@ export function prepareViews(): Promise<boolean> {
  */
 function change(fn: (views: RoomView[]) => RoomView[] | null): Promise<void> {
   const apply = (): Promise<void> => {
+    if (_retained.version > VIEWS_VERSION) {
+      // Written back by this build, the set would lose what the newer one meant.
+      _onError("Your tabs were saved by a newer version of Quark. Update Quark on this device to change them.");
+      return Promise.resolve();
+    }
     const next = fn(allViews());
     return next ? saveViews(next) : Promise.resolve();
   };
@@ -207,7 +223,7 @@ function saveViews(next: RoomView[]): Promise<void> {
   const previous = allViews();
   AppState.set("roomViews", next);
   _seenStored = true;
-  const content = serializeViews(next);
+  const content = serializeViews(next, _retained);
   _pending = { json: canonicalJson(content), at: _now() };
   _writeChain = _writeChain.then(async () => {
     try {
