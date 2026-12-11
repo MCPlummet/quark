@@ -162,7 +162,7 @@
         nativeBuildInputs = with pkgs; [
           rustToolchain
           nodejs_22
-          nodePackages.pnpm
+          pnpm
           cargo-tauri
           pkg-config
 
