@@ -30,6 +30,8 @@ const MENU_TOUCH: Readonly<Record<MenuSurface, boolean>> = {
   room: true,      // long press in the room list
   section: true,   // long press on a subspace label
   space: true,     // long press on a space icon
+  tab: true,       // long press on a tab icon
+  strip: true,     // long press on the strip's empty space
   overflow: true,  // the mobile top bar's ⋮ — mobile-only by definition
   create: true,    // the room list header's + (in the drawer on mobile)
   // Desktop only: on touch the compose box keeps the native selection callout.
@@ -42,6 +44,8 @@ const MENU_POINTER: Readonly<Record<MenuSurface, boolean>> = {
   room: true,
   section: true,
   space: true,
+  tab: true,
+  strip: true,
   // The mobile top bar does not exist on desktop, so this surface is touch-only
   // and cannot be what makes an action pointer-reachable.
   overflow: false,
@@ -65,6 +69,7 @@ const CHROME_TOUCH: Readonly<Record<ChromeSurface, boolean>> = {
   "status-bar": true,
   "drawer": true,
   "settings": true,
+  "room-list-header": true,
 };
 
 /** Whether a piece of chrome is visible on desktop. */
@@ -78,6 +83,7 @@ const CHROME_POINTER: Readonly<Record<ChromeSurface, boolean>> = {
   "status-bar": true,
   "drawer": true,
   "settings": true,
+  "room-list-header": true,
 };
 
 export interface Reachability {

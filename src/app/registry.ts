@@ -50,6 +50,10 @@ export type MenuSurface =
   | "room"
   | "space"
   | "section"
+  /** A room-list tab on the space strip (Home, All Rooms, your own). */
+  | "tab"
+  /** The space strip's empty space, below and between its icons. */
+  | "strip"
   /**
    * The mobile top bar's ⋮ menu. Mobile hides the desktop room header, which
    * carried the only pointer affordance for search and pinned messages, so
@@ -77,7 +81,9 @@ export type ChromeSurface =
   | "status-bar"
   | "drawer"
   | "settings"
-  | "timeline";
+  | "timeline"
+  /** The room list header's sort button, shown while a tab is listed. */
+  | "room-list-header";
 
 export interface BindingSpec {
   /** Key sequence in keymapManager's syntax, e.g. "gg" or "Ctrl-e". */
@@ -911,13 +917,14 @@ const ACTION_LITERALS = [
     menus: [
       { surface: "create", label: "New space", group: 1, order: 2 },
       { surface: "space", label: "New subspace", group: 2, order: 2 },
+      { surface: "strip", label: "New space", group: 2, order: 1 },
     ],
     chrome: ["space-strip"],
   },
   {
-    // Within the room's section of a space's list. Pseudo-spaces (Home, DMs,
-    // Groups) sort by activity and have no order to change; the menu rows are
-    // only offered where a move is possible.
+    // Within the room's section of a space's list or a tab's (which the first
+    // move makes hand-sorted); the menu rows are only offered where a move is
+    // possible.
     id: "move-room-up",
     description: "Move the room up in its space",
     requires: ["room"],
@@ -932,6 +939,119 @@ const ACTION_LITERALS = [
     bindings: [{ sequence: "J", context: "roomlist" }],
     menus: [{ surface: "room", label: "Move down", group: 3, order: 4 }],
     palette: true,
+  },
+
+  // ── Room tags ──────────────────────────────────────────────────────────
+  // Tabs filter and group by `m.tag`. Favourite gets a menu row each way, the
+  // same as mute; any other tag is typed (`:tag work`) or edited in the room
+  // settings' tags field.
+  {
+    id: "favourite-room",
+    description: "Mark this room as a favourite",
+    requires: ["room"],
+    command: { name: "favourite", aliases: ["fav", "favorite"] },
+    menus: [{ surface: "room", label: "Favourite", group: 3, order: 2.5 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "unfavourite-room",
+    description: "Remove this room from your favourites",
+    requires: ["room"],
+    command: { name: "unfavourite", aliases: ["unfav", "unfavorite"] },
+    menus: [{ surface: "room", label: "Unfavourite", group: 3, order: 2.5 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "tag-room",
+    description: "Tag this room (work, favourite, low priority, …)",
+    requires: ["room"],
+    command: { name: "tag", args: "<tag>" },
+    chrome: ["settings"],
+  },
+  {
+    id: "untag-room",
+    description: "Remove a tag from this room",
+    requires: ["room"],
+    command: { name: "untag", args: "<tag>" },
+    chrome: ["settings"],
+  },
+
+  // ── Room-list tabs ─────────────────────────────────────────────────────
+  // The tab menu is a right-click or long press on a tab in the space strip.
+  // From the keyboard each acts on the tab being viewed, and `:tabs` reaches
+  // every one of them, hidden tabs included.
+  {
+    id: "open-tabs",
+    description: "Show, hide, order and edit the room-list tabs",
+    requires: ["session"],
+    command: { name: "tabs", aliases: ["edittab"] },
+    menus: [{ surface: "tab", label: "Edit tab…", group: 1, order: 1 }, { surface: "strip", label: "Edit tabs…", group: 1, order: 2 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "new-tab",
+    description: "Add a room-list tab",
+    requires: ["session"],
+    command: { name: "newtab", aliases: ["mktab"], args: "[name]" },
+    menus: [{ surface: "tab", label: "New tab…", group: 3, order: 1 }, { surface: "strip", label: "New tab…", group: 1, order: 1 }],
+  },
+  {
+    // A shortcut tab: the room alone, opened by selecting the tab, drawn with
+    // its avatar (a DM's, the other person's picture).
+    id: "pin-room-tab",
+    description: "Put this room or DM on the strip as a tab that opens it",
+    requires: ["room"],
+    command: { name: "pintab", aliases: ["tabroom"], args: "[room-id]" },
+    menus: [{ surface: "room", label: "Add as tab", group: 3, order: 2.7 }],
+  },
+  {
+    id: "hide-tab",
+    description: "Hide the room-list tab (bring it back from :tabs)",
+    requires: ["session"],
+    command: { name: "hidetab" },
+    menus: [{ surface: "tab", label: "Hide tab", group: 1, order: 2 }],
+  },
+  {
+    id: "move-tab-up",
+    description: "Move the tab up the strip",
+    requires: ["session"],
+    menus: [{ surface: "tab", label: "Move up", group: 2, order: 1 }],
+    palette: true,
+  },
+  {
+    id: "move-tab-down",
+    description: "Move the tab down the strip",
+    requires: ["session"],
+    menus: [{ surface: "tab", label: "Move down", group: 2, order: 2 }],
+    palette: true,
+  },
+  {
+    id: "sort-tab",
+    description: "Sort the tab being viewed: recent, unread, name, or by hand",
+    requires: ["session"],
+    command: { name: "sort", args: "<recent|unread|name|hand>" },
+    chrome: ["room-list-header"],
+  },
+  {
+    id: "group-tab",
+    description: "Group the tab being viewed: none, kind, space, or tag",
+    requires: ["session"],
+    command: { name: "group", args: "<none|kind|space|tag>" },
+    chrome: ["room-list-header"],
+  },
+  {
+    id: "reset-tab",
+    description: "Reset a built-in tab to how it ships",
+    requires: ["session"],
+    command: { name: "resettab" },
+    menus: [{ surface: "tab", label: "Reset tab", group: 4, order: 1 }],
+  },
+  {
+    id: "delete-tab",
+    description: "Delete a tab you made",
+    requires: ["session"],
+    command: { name: "deletetab", aliases: ["rmtab"] },
+    menus: [{ surface: "tab", label: "Delete tab", group: 4, order: 2, danger: true }],
   },
 
   // ── Membership ─────────────────────────────────────────────────────────
