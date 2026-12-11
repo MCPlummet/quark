@@ -4860,7 +4860,7 @@ dependencies = [
 
 [[package]]
 name = "quark"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "ammonia",
  "chrono",
@@ -4897,6 +4897,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webkit2gtk",
  "webpki-root-certs",
  "wiremock",
  "wl-clipboard-rs",

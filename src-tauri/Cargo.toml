@@ -1,6 +1,6 @@
 [package]
 name = "quark"
-version = "0.24.1"
+version = "0.25.0"
 edition = "2021"
 description = "A CLI-styled Matrix client"
 authors = ["mcplummet"]
@@ -9,9 +9,10 @@ repository = "https://github.com/mcplummet/quark"
 homepage = "https://quark.tel"
 
 [dependencies]
-# `devtools` is intentionally NOT enabled: Tauri turns the Web Inspector on
-# automatically in debug builds, and the `devtools` feature is only what would
-# additionally enable it in *release* builds — which we don't want shipping.
+# Tauri's `devtools` is not enabled here: Tauri turns the Web Inspector on
+# automatically in debug builds, and its `devtools` feature is only what would
+# additionally enable it in *release* builds, which installers don't ship. This
+# crate's own opt-in `devtools` feature (below) turns it on, behind a setting.
 # 2.12 is a hard floor, not incidental, for two iOS reasons:
 # - 2.11 is the first release whose runtime handles WKWebView's
 #   `webViewWebContentProcessDidTerminate:` and reloads the webview. Without it,
@@ -120,6 +121,8 @@ gtk = "0.18"
 # The handlers tauri-plugin-shell's `open` uses, started by `desktop_open`
 # without Quark's LD_LIBRARY_PATH. Same major as the plugin's copy.
 open = "5"
+# The inspector switch (src/devtools.rs): the same webkit2gtk wry builds on.
+webkit2gtk = "2.0"
 wl-clipboard-rs = "0.9"
 x11-clipboard = "0.9"
 
@@ -165,6 +168,9 @@ webpki-root-certs = "1"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The Web Inspector in a release build, off until `[debug] devtools` turns it
+# on (src/devtools.rs). Not in default: release installers ship without it.
+devtools = ["tauri/devtools"]
 
 # Cargo's default release profile keeps symbol tables, which leaves the Android
 # JNI .so (libquark_lib.so) unstripped — and nothing in the Gradle release path

@@ -118,7 +118,7 @@
 
           # X11 / clipboard / notifications
           xdotool
-          xorg.libxcb
+          libxcb
           libnotify
           dbus
           fuse
@@ -162,7 +162,10 @@
         nativeBuildInputs = with pkgs; [
           rustToolchain
           nodejs_22
-          pnpm
+          # nixpkgs 26.11 dropped nodePackages, and its plain `pnpm` is pnpm 12;
+          # package.json pins 10.x. Take pnpm_10_latest where it exists, as
+          # nix/package.nix does, since nixos-26.05 marks its pnpm_10 insecure.
+          (pkgs.pnpm_10_latest or pnpm_10)
           cargo-tauri
           pkg-config
 
@@ -180,6 +183,20 @@
           # Flatpak packaging
           flatpak-builder
           appstream  # provides appstreamcli for metainfo validation
+
+          # Faster linking for the incremental `cargo build` / `cargo tauri dev`
+          # loop (devShell only — no effect on the sandboxed `nix build`). Wired
+          # via RUSTFLAGS in the shellHook. sccache was measured on this tree and
+          # gave a 0% cache hit rate — the matrix-sdk/Tauri dep graph is
+          # proc-macro/build-script heavy and sccache can't cache those or
+          # incremental output — so it's deliberately omitted.
+          #
+          # Linux-only. nixpkgs does list darwin in mold's meta.platforms, but the
+          # binary only speaks ELF: on aarch64-darwin it rejects the Apple linker
+          # flags the toolchain passes (`-platform_version`, `-no_deduplicate`), so
+          # `-fuse-ld=mold` fails every link — and the wrapper is broken enough that
+          # even `mold --version` exits non-zero.
+          mold
         ];
 
         buildInputs = tauriDeps;
@@ -286,6 +303,16 @@
             # extract-and-run rather than mount via FUSE.
             export APPIMAGETOOL="${fakeAppimagetool}"
             export APPIMAGE_EXTRACT_AND_RUN=1
+
+            # Faster linking for the incremental Rust build loop (devShell only —
+            # no effect on the sandboxed `nix build`). Set for the host triple
+            # only, not as RUSTFLAGS: direnv carries this shell's environment
+            # into `nix develop .#android`, and RUSTFLAGS would reach the NDK
+            # linker for the Android targets too. A RUSTFLAGS of your own takes
+            # precedence over this, so mold is off while it is set. Use the bare
+            # `-fuse-ld=mold` name (mold is on PATH via nativeBuildInputs) — gcc
+            # rejects an absolute store path passed to -fuse-ld=.
+            export CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           '';
         };
 

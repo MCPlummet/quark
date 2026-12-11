@@ -74,17 +74,21 @@ describe("dispatchAction — command palette", () => {
 });
 
 describe("dispatchAction — chord-bound actions", () => {
-  it("wraps the compose selection for each formatting action", () => {
-    const wrapSelection = vi.fn();
-    const components = { input: { wrapSelection } } as unknown as AppComponents;
-    for (const [action, marker] of [
-      ["format-bold", "**"],
-      ["format-italic", "*"],
-      ["format-underline", "__"],
-      ["format-strikethrough", "~~"],
+  // Toggles rather than wraps, so a chord agrees with the compose menu's chips.
+  it("toggles the compose selection's markers for each formatting action", () => {
+    const toggleWrap = vi.fn();
+    const components = { input: { toggleWrap } } as unknown as AppComponents;
+    for (const [action, marker, parity] of [
+      ["format-bold", "**", undefined],
+      // Counts the run of `*`, so italic on bold adds rather than strips.
+      ["format-italic", "*", true],
+      ["format-underline", "__", undefined],
+      ["format-strikethrough", "~~", undefined],
+      ["format-spoiler", "||", undefined],
+      ["format-code", "`", undefined],
     ] as const) {
       dispatchAction(action, components);
-      expect(wrapSelection).toHaveBeenLastCalledWith(marker);
+      expect(toggleWrap).toHaveBeenLastCalledWith(marker, marker, { parity });
     }
   });
 });
