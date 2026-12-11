@@ -372,8 +372,12 @@ export function dispatchAction(action: string, components: AppComponents): void 
     case "format-italic":
     case "format-underline":
     case "format-strikethrough":
-      input.toggleWrap(FORMAT_MARKERS[action].marker);
+    case "format-spoiler":
+    case "format-code": {
+      const { marker, parity } = FORMAT_MARKERS[action];
+      input.toggleWrap(marker, marker, { parity });
       break;
+    }
 
     case "compose-undo":
       input.undo();

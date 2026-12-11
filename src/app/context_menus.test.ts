@@ -131,7 +131,7 @@ describe("compose menu", () => {
   const ALL: MenuHandlers = {
     "format-bold": noop, "format-italic": noop, "format-underline": noop,
     "format-strikethrough": noop, "format-spoiler": noop, "format-code": noop,
-    "cut": noop, "copy-selection": noop, "paste": noop, "paste-plain": noop,
+    "cut": noop, "copy-selection": noop, "paste": noop,
     "search-web": noop, "copy-as-quote": noop,
     "open-emoji-picker": noop, "open-gif-picker": noop, "attach-file": noop, "insert-mention": noop,
     "compose-undo": noop, "compose-redo": noop, "discard-draft": noop,
@@ -141,7 +141,7 @@ describe("compose menu", () => {
   it("lays out the converged design", () => {
     expect(shape(buildMenu("compose", composeCtx(), ALL))).toEqual([
       "[format]", "chips(BIUS‖`)",
-      "[clipboard]", "Cut", "Copy", "Paste", "Paste as plain text",
+      "[clipboard]", "Cut", "Copy", "Paste",
       "[selection]", "Search web", "Copy as quote",
       "[insert]", "Emoji…", "GIF…", "Attach file…", "Mention…",
       "[draft]", "Undo", "Redo", "Discard draft",
