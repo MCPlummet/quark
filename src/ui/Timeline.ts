@@ -2,6 +2,7 @@
 
 import { createReactionBar, updateReactionBar, type ReactionGroup } from "./Reactions.js";
 import { attachLongPress } from "../app/long_press.js";
+import { externalLinkAt } from "../app/links.js";
 import { invoke } from "../ipc/invoke.js";
 import type { SearchResult } from "../ipc/types.js";
 import { appendCaption, buildFileAffordance, renderMessageText } from "./message_body.js";
@@ -36,6 +37,19 @@ function createBlobUrl(data_base64: string, mime_type: string): string {
 function revokeActiveBlobUrls(): void {
   for (const url of _activeBlobUrls) URL.revokeObjectURL(url);
   _activeBlobUrls.length = 0;
+}
+
+/**
+ * The document selection, but only when it actually lies inside `el` — a
+ * highlight left over in some other message must not put a "selection" group
+ * in this message's context menu.
+ */
+export function selectionWithin(el: HTMLElement | null): string {
+  if (!el) return "";
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return "";
+  if (!el.contains(sel.getRangeAt(0).commonAncestorContainer)) return "";
+  return sel.toString();
 }
 
 // ── URL linkification ─────────────────────────────────────────────────────────
@@ -977,8 +991,14 @@ export class Timeline {
   private _unreadCount = 0;
   /** Fired when an "(edited)" marker is clicked — passes (eventId, originalBody). */
   private _onShowRevisionHistoryCallback: ((eventId: string, originalBody: string) => void) | null = null;
-  /** Fired when the user right-clicks a message — passes (eventId, x, y). */
-  private _onContextMenuCallback: ((eventId: string, x: number, y: number) => void) | null = null;
+  /**
+   * Fired when the user right-clicks (or long-presses) a message — passes
+   * (eventId, x, y, selection), where `selection` is any text highlighted
+   * inside that message, so the menu can offer selection-scoped rows.
+   */
+  private _onContextMenuCallback:
+    | ((eventId: string, x: number, y: number, selection: string, link?: string) => void)
+    | null = null;
 
   // ── Read receipts ──────────────────────────────────────────────────────────
   /** Each user's latest-read position: the receipted event ID and its timestamp
@@ -1198,7 +1218,10 @@ export class Timeline {
       const msgEl = target.closest<HTMLElement>("[data-message-id]");
       if (msgEl?.dataset.messageId) {
         e.preventDefault();
-        this._onContextMenuCallback?.(msgEl.dataset.messageId, e.clientX, e.clientY);
+        this._onContextMenuCallback?.(
+          msgEl.dataset.messageId, e.clientX, e.clientY, selectionWithin(msgEl),
+          externalLinkAt(e.target) ?? undefined,
+        );
       }
     });
 
@@ -1210,7 +1233,8 @@ export class Timeline {
       ignoreSelector: "a, button, img, .message__link, .message__edited-marker",
       resolve: (target) =>
         target.closest<HTMLElement>("[data-message-id]")?.dataset.messageId ?? null,
-      onLongPress: (eventId, x, y) => this._onContextMenuCallback?.(eventId, x, y),
+      onLongPress: (eventId, x, y) =>
+        this._onContextMenuCallback?.(eventId, x, y, this._selectionInMessage(eventId)),
     });
 
     this._scheduleDayRollover();
@@ -1313,8 +1337,12 @@ export class Timeline {
     this._onScrollBottomCallback = cb;
   }
 
-  /** Register a callback fired when the user right-clicks a message — passes (eventId, x, y). */
-  onContextMenu(cb: (eventId: string, x: number, y: number) => void): void {
+  /**
+   * Register a callback fired when the user right-clicks (or long-presses) a
+   * message — passes (eventId, x, y, selection, link), `link` being the
+   * external URL right-clicked on, if any.
+   */
+  onContextMenu(cb: (eventId: string, x: number, y: number, selection: string, link?: string) => void): void {
     this._onContextMenuCallback = cb;
   }
 
@@ -1325,7 +1353,12 @@ export class Timeline {
    * long-press paths all raise one menu built from one place.
    */
   emitContextMenu(eventId: string, x: number, y: number): void {
-    this._onContextMenuCallback?.(eventId, x, y);
+    this._onContextMenuCallback?.(eventId, x, y, this._selectionInMessage(eventId));
+  }
+
+  /** Text highlighted inside a timeline message. */
+  private _selectionInMessage(eventId: string): string {
+    return selectionWithin(this._el.querySelector<HTMLElement>(`[data-message-id="${eventId}"]`));
   }
 
   /**

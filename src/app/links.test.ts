@@ -21,6 +21,7 @@ import {
   appendLinkifiedText,
   createMessageLink,
   decorateMessageLinks,
+  externalLinkAt,
   installLinkGuard,
   isExternalHref,
   openExternalUrl,
@@ -232,5 +233,33 @@ describe("global link guard (#46)", () => {
     // still the one that opens — and it opens exactly once.
     fire(a, "click");
     expect(openCalls()).toHaveLength(1);
+  });
+});
+
+describe("externalLinkAt", () => {
+  it("finds the external link around the target", () => {
+    const a = createMessageLink("https://example.com/x", "label");
+    const span = document.createElement("span");
+    a.textContent = "";
+    a.appendChild(span);
+    host.appendChild(a);
+    expect(externalLinkAt(span)).toBe("https://example.com/x");
+  });
+
+  it("ignores non-links, neutralised links and download anchors", () => {
+    const text = document.createElement("span");
+    host.appendChild(text);
+    expect(externalLinkAt(text)).toBeNull();
+    expect(externalLinkAt(null)).toBeNull();
+
+    const js = document.createElement("a");
+    js.setAttribute("href", "javascript:alert(1)");
+    host.appendChild(js);
+    expect(externalLinkAt(js)).toBeNull();
+
+    const dl = createMessageLink("https://example.com/file.png");
+    dl.setAttribute("download", "file.png");
+    host.appendChild(dl);
+    expect(externalLinkAt(dl)).toBeNull();
   });
 });

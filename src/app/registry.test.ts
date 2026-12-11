@@ -160,14 +160,19 @@ describe("menuEntries", () => {
   it("returns message-menu rows sorted by group then order", () => {
     const rows = menuEntries("message").map((r) => r.id);
     expect(rows).toEqual([
+      "open-link",
+      "copy-link",
       "reply",
       "react",
       "open-thread",
       "copy-message",
+      "copy-as-quote",
       "select-message-text",
-      "view-raw-event",
+      "search-web",
+      "copy-selection",
       "save-image-photos",
       "save-image-file",
+      "view-raw-event",
       "edit",
       "redact",
     ]);
