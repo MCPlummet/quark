@@ -2001,15 +2001,19 @@ alongside `openExternalUrl` opened every link twice.
   Any other text paste never reaches the backend. Linux only; the command
   returns nothing elsewhere. A page can write a URI list to the clipboard
   itself (a `copy` handler's `setData`), so "only what the clipboard lists"
-  would otherwise let script in the webview name the files it reads back. Two
-  checks close that, each enough on its own. The read is refused while Quark's
-  own process owns the selection (GDK's `selection_owner_get`, which answers on
-  both its X11 and Wayland backends). It is also refused when the selection
-  carries `org.webkitgtk.WebKit.custom-pasteboard-data`, the type WebKit adds to
-  everything a page writes and no file manager offers. The second check still
-  holds if a clipboard manager takes over a page's list after Quark lets go of
-  it. A refused read behaves like a clipboard with no file list: the text
-  pastes as text.
+  would otherwise let script in the webview name the files it reads back. The
+  read is refused when the selection carries
+  `org.webkitgtk.WebKit.custom-pasteboard-data`, the type WebKit adds to
+  everything a page writes and no file manager offers. That check still holds
+  if a clipboard manager takes over a page's list after Quark lets go of it.
+  When the list is read over X11, it is also refused while one of Quark's own
+  windows owns X `CLIPBOARD` (GDK's `selection_owner_get`). That check is
+  X11-only. Under Xwayland the compositor hands X `CLIPBOARD` back only when an
+  X11 window gains focus. So a copy another app makes while Quark keeps focus
+  (a KDE Connect share, a clipboard manager) still names Quark as the X owner.
+  The Wayland read, which sees that copy, must not trust the stale answer. A
+  refused read behaves like a clipboard with no file list: the text pastes as
+  text.
 - **Dropping.** Files dropped anywhere on the window attach to the open room.
   The composer shows a dashed accent border while a drag is over the window.
   Tauri keeps OS drops for itself (`dragDropEnabled`, left at its default), so

@@ -1704,26 +1704,31 @@ pub async fn read_clipboard_files(
     // A list Quark itself is serving was written by the webview — a page's
     // `copy` handler can put any URI list there — so reading it would let the
     // page name the files it gets back. Only another app's copy is the user's.
-    if quark_owns_clipboard(&app).await? {
-        tracing::debug!("Quark owns the clipboard; not reading it as copied files");
-        return Ok(Default::default());
-    }
+    // The reader refuses a list a page wrote on either clipboard; this answer
+    // adds a second refusal for the X11 read only (see `read_clipboard_files`).
+    let quark_owns_x11 = quark_owns_x11_clipboard(&app).await?;
     // A clipboard owner that never answers would otherwise hold the paste open
     // for good; the blocking read is abandoned (not cancelled) past this.
-    let read = tauri::async_runtime::spawn_blocking(crate::clipboard_files::read_clipboard_files);
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        crate::clipboard_files::read_clipboard_files(quark_owns_x11)
+    });
     match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
         Ok(joined) => joined.map_err(|e| format!("Failed to read the clipboard: {e}"))?,
         Err(_) => Err("The clipboard didn't answer".into()),
     }
 }
 
-/// Whether this process owns the clipboard selection. GDK tracks that on both
-/// its X11 and Wayland backends; it must be asked on the main thread.
+/// Whether one of this process's X11 windows owns X `CLIPBOARD`. GDK asks the
+/// X server, and must be asked on the main thread. On GDK's Wayland backend
+/// Quark has no X11 windows, so it cannot own the X selection.
 #[cfg(target_os = "linux")]
-async fn quark_owns_clipboard(app: &AppHandle) -> Result<bool, String> {
+async fn quark_owns_x11_clipboard(app: &AppHandle) -> Result<bool, String> {
+    use gtk::glib::prelude::ObjectExt;
+
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = tx.send(gtk::gdk::selection_owner_get(&gtk::gdk::SELECTION_CLIPBOARD).is_some());
+        let on_x11 = gtk::gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkX11Display");
+        let _ = tx.send(on_x11 && gtk::gdk::selection_owner_get(&gtk::gdk::SELECTION_CLIPBOARD).is_some());
     })
     .map_err(|e| format!("Failed to check the clipboard: {e}"))?;
     // Fail closed: an unanswered check is not permission to read.
@@ -1731,7 +1736,7 @@ async fn quark_owns_clipboard(app: &AppHandle) -> Result<bool, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn quark_owns_clipboard(_app: &AppHandle) -> Result<bool, String> {
+async fn quark_owns_x11_clipboard(_app: &AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
