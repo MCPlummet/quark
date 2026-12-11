@@ -33,12 +33,18 @@ pub struct TestHomeserver {
 
 impl TestHomeserver {
     pub async fn new() -> Self {
+        Self::with_versions([MatrixVersion::V1_1]).await
+    }
+
+    /// A homeserver advertising `versions`, for code whose request depends on
+    /// them (ruma picks an endpoint's path from what the server supports).
+    pub async fn with_versions(versions: impl IntoIterator<Item = MatrixVersion>) -> Self {
         let server = MockServer::start().await;
         // The app's own builder settings, so tests see what the app would.
         let client = crate::matrix::client::client_builder()
             .homeserver_url(server.uri())
             // Known up front, so the client never asks `/versions`.
-            .server_versions([MatrixVersion::V1_1])
+            .server_versions(versions)
             .build()
             .await
             .expect("build test client");

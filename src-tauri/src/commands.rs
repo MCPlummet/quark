@@ -1910,7 +1910,38 @@ pub struct UrlPreview {
     pub site_name: Option<String>,
 }
 
-/// Fetch URL preview metadata from the homeserver (MSC or /_matrix/media/v3/preview_url).
+/// The homeserver's preview of `url`, if it gives one with a title,
+/// description or image.
+///
+/// Asked at the authenticated `/_matrix/client/v1/media/preview_url` (Matrix
+/// 1.11, MSC3916) on a server that advertises it: that's the only path a server
+/// on authenticated media need answer, and Synapse doesn't route the legacy one
+/// there at all. Any other server gets the legacy `/_matrix/media/v3/preview_url`.
+///
+/// Decided here, not left to ruma: on a server advertising neither, ruma sends
+/// the authenticated request to MSC3916's unstable path regardless.
+async fn homeserver_url_preview(client: &matrix_sdk::Client, url: &str) -> Option<UrlPreview> {
+    use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1;
+    use matrix_sdk::ruma::api::Metadata;
+
+    let supported = client.supported_versions().await.ok()?;
+    let data = if <v1::Request as Metadata>::PATH_BUILDER.is_supported(&supported) {
+        client.send(v1::Request::new(url.to_owned())).await.ok()?.data?
+    } else {
+        #[allow(deprecated)]
+        let request =
+            matrix_sdk::ruma::api::client::media::get_media_preview::v3::Request::new(url.to_owned());
+        client.send(request).await.ok()?.data?
+    };
+    let value = serde_json::from_str::<serde_json::Value>(data.get()).ok()?;
+    let field = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let (title, description, image_url, site_name) =
+        (field("og:title"), field("og:description"), field("og:image"), field("og:site_name"));
+    (title.is_some() || description.is_some() || image_url.is_some())
+        .then_some(UrlPreview { title, description, image_url, site_name })
+}
+
+/// Fetch URL preview metadata from the homeserver (`homeserver_url_preview`).
 /// Falls back to a direct HTTP GET + OG-tag extraction if the homeserver API fails.
 /// Returns None if neither source yields usable metadata.
 #[tauri::command]
@@ -1929,28 +1960,8 @@ pub async fn get_url_preview(
     }
 
     // ── 1. Try the Matrix homeserver URL-preview API ──────────────────────
-    #[allow(deprecated)]
-    let hs_result = {
-        use matrix_sdk::ruma::api::client::media::get_media_preview::v3::Request as PreviewRequest;
-        #[allow(deprecated)]
-        let request = PreviewRequest::new(url.clone());
-        #[allow(deprecated)]
-        client.send(request).await
-    };
-
-    if let Ok(response) = hs_result {
-        if let Some(data) = response.data {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.get()) {
-                let title = value.get("og:title").and_then(|v| v.as_str()).map(str::to_string);
-                let description = value.get("og:description").and_then(|v| v.as_str()).map(str::to_string);
-                let image_url = value.get("og:image").and_then(|v| v.as_str()).map(str::to_string);
-                let site_name = value.get("og:site_name").and_then(|v| v.as_str()).map(str::to_string);
-
-                if title.is_some() || description.is_some() || image_url.is_some() {
-                    return Ok(Some(UrlPreview { title, description, image_url, site_name }));
-                }
-            }
-        }
+    if let Some(preview) = homeserver_url_preview(&client, &url).await {
+        return Ok(Some(preview));
     }
 
     // ── 2. Direct HTTP fallback: fetch the page and extract OG tags ───────
@@ -3023,6 +3034,54 @@ mod tests {
                 .query_row("SELECT count(*) FROM kv WHERE key = 'quark-test-marker'", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(markers, 1);
+        }
+    }
+
+    /// Where `homeserver_url_preview` asks for a preview. Matrix 1.11 moved
+    /// it to the authenticated `/_matrix/client/v1/media/preview_url`, and a
+    /// server on authenticated media need not answer the legacy path at all.
+    mod url_preview {
+        use super::super::homeserver_url_preview;
+        use crate::matrix::test_support::TestHomeserver;
+        use matrix_sdk::ruma::api::MatrixVersion;
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        const V1: &str = "/_matrix/client/v1/media/preview_url";
+        const LEGACY: &str = "/_matrix/media/v3/preview_url";
+
+        async fn mount_preview(hs: &TestHomeserver, at: &str) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(query_param("url", "https://example.org/"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "og:title": "Example" })),
+                )
+                .mount(&hs.server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_server_on_authenticated_media_previews_through_it() {
+            let hs = TestHomeserver::with_versions([MatrixVersion::V1_11]).await;
+            mount_preview(&hs, V1).await;
+
+            let preview = homeserver_url_preview(&hs.client, "https://example.org/").await;
+
+            assert_eq!(preview.and_then(|p| p.title).as_deref(), Some("Example"));
+            assert_eq!(hs.requests_to(LEGACY).await, 0);
+        }
+
+        #[tokio::test]
+        async fn an_older_server_previews_through_the_legacy_endpoint() {
+            let hs = TestHomeserver::with_versions([MatrixVersion::V1_1]).await;
+            mount_preview(&hs, LEGACY).await;
+
+            let preview = homeserver_url_preview(&hs.client, "https://example.org/").await;
+
+            assert_eq!(preview.and_then(|p| p.title).as_deref(), Some("Example"));
+            assert_eq!(hs.requests_to(V1).await, 0);
         }
     }
 
