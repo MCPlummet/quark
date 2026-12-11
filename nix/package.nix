@@ -44,9 +44,14 @@
   gtk3,
   librsvg,
   openssl,
+  sqlcipher,
   dbus,
   webkitgtk_4_1,
   xdg-utils,
+  # Build in the Web Inspector, off until Settings → General → Debug turns it
+  # on (the crate's `devtools` feature; DESIGN.md → Debugging). For a machine
+  # you debug on: `quark.override { withDevtools = true; }`.
+  withDevtools ? false,
 }:
 
 let
@@ -64,6 +69,27 @@ let
       export WEBKIT_DISABLE_DMABUF_RENDERER=1
     fi
   '';
+
+  # SQLCipher for rusqlite and matrix-sdk-sqlite, which Cargo unifies into one
+  # libsqlite3-sys (see the rusqlite comment in src-tauri/Cargo.toml). Linked from
+  # nixpkgs instead of the copy `bundled-sqlcipher` would compile, so it gets
+  # nixpkgs' SQLite and SQLCipher security fixes.
+  #
+  # The bundled build compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1 and nixpkgs'
+  # does not. matrix-sdk-sqlite 0.9 depends on that default: it runs
+  # `PRAGMA foreign_keys = ON` only on the connection that applies its v3
+  # event-cache migration, and every other pooled connection relies on the
+  # default for the ON DELETE CASCADE from `linked_chunks` to `events` and
+  # `gaps`. Without it, clearing a room's event cache leaves its events behind,
+  # and a reload can pick them up again under a reused chunk id.
+  sqlcipherWithForeignKeys = sqlcipher.overrideAttrs (old: {
+    env = old.env // {
+      NIX_CFLAGS_COMPILE = toString [
+        old.env.NIX_CFLAGS_COMPILE
+        "-DSQLITE_DEFAULT_FOREIGN_KEYS=1"
+      ];
+    };
+  });
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "quark";
@@ -78,6 +104,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
       ../index.html
       ../package.json
       ../pnpm-lock.yaml
+      ../pnpm-workspace.yaml
       ../tsconfig.json
       ../vite.config.ts
       ../src
@@ -87,17 +114,23 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   cargoLock.lockFile = ../src-tauri/Cargo.lock;
   cargoRoot = "src-tauri";
+  buildFeatures = lib.optionals withDevtools [ "devtools" ];
   buildAndTestSubdir = finalAttrs.cargoRoot;
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version;
-    # The fetcher only reads the manifest + lockfile; narrowing its src keeps
-    # unrelated source changes from re-running the (networked) fetch.
+    # The fetcher only reads the manifest + lockfile + settings; narrowing its
+    # src keeps unrelated source changes from re-running the (networked) fetch.
+    # pnpm-workspace.yaml is listed so the fetch runs under the repo's pnpm
+    # settings. Today it fetches the same store with or without the file. The
+    # copy the build depends on is the one in `src` above: the offline install
+    # reads onlyBuiltDependencies from it to run esbuild's postinstall.
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
         ../package.json
         ../pnpm-lock.yaml
+        ../pnpm-workspace.yaml
       ];
     };
     pnpm = pnpm_10_latest;
@@ -107,7 +140,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     # and prints the correct hash in its job summary, so a contributor without
     # Nix can fix it by copying a string. Locally: set to lib.fakeHash, rebuild,
     # copy the "got:" hash from the mismatch error.
-    hash = "sha256-/aoG4Nfv8OPe3MFdd521878Ndub5pbbrwPqwt3/gn90=";
+    hash = "sha256-YgaQP+OY189pERY0OGMfJIPj//+p42DMdye8LRXTCEU=";
   };
 
   nativeBuildInputs = [
@@ -127,6 +160,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   buildInputs = [
     openssl # native-tls for matrix-sdk/reqwest
+    sqlcipherWithForeignKeys # rusqlite + matrix-sdk-sqlite; see its definition
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux ([
     gtk3
@@ -155,6 +189,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   '';
 
   env.OPENSSL_NO_VENDOR = 1;
+  # Link sqlcipherWithForeignKeys above through pkg-config, not the copy
+  # `bundled-sqlcipher` compiles. nixpkgs 26.11's cargo setup hook exports it
+  # too; setting it here makes older nixpkgs link the same way.
+  env.LIBSQLITE3_SYS_USE_PKG_CONFIG = 1;
 
   # CI gates `pnpm test` + `cargo test` already; the sandbox lacks the D-Bus
   # session some backend tests expect.

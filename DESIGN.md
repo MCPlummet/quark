@@ -708,14 +708,17 @@ is asserted, not aspired to: `src/app/parity.ts` models how each registry action
 can be reached and `parity.test.ts` fails a build that leaves one unreachable.
 An action that genuinely cannot have a pointer or touch affordance carries a
 `parityExempt` reason on its registry entry — navigation, whose pointer
-equivalent is clicking the thing itself, and the markdown formatting chords,
-which are keyboard-only by the decision recorded in `Input.ts`.
+equivalent is clicking the thing itself; the markdown formatting toggles,
+which have keyboard chords and the desktop compose menu but no touch path by
+the decision recorded in `Input.ts`; and the compose menu's clipboard and draft
+rows, which restate what the text field already gives keyboard and touch users.
 
 The model deliberately distinguishes surfaces that exist in only one modality.
 The desktop room header is `display: none` on mobile and the timeline's hover
 action bar has no hover to respond to, so neither counts as touch reach; the
-mobile top bar and its `⋮` menu do not count as pointer reach. Those four
-asymmetries are what the v0.20.0 audit found features hiding behind.
+mobile top bar and its `⋮` menu do not count as pointer reach; the
+compose-box menu is desktop-only and does not count as touch reach. The first
+four asymmetries are what the v0.20.0 audit found features hiding behind.
 
 Reachability "via the command palette" is tracked separately, because the
 palette lists nearly everything and an assertion that accepted it everywhere
@@ -933,7 +936,9 @@ The room list has a two-column layout inspired by Cinny:
 
 **Left strip — Space selector:**
 - Narrow vertical strip showing space icons (avatar images or first-letter fallback)
-- A "Home" icon at the top for rooms not in any space, and a "DMs" icon
+- Room-list **tabs** above and below the spaces — see *Room-list tabs* below.
+  By default: Home (`⌂`) and All Rooms (`≡`) above, Direct Messages (`✉`) and
+  Group Rooms (`#`) below
 - Spaces display their avatar/icon; this is the only place icons appear in the room list
 - The space list ends in a `+` that creates a space (see *Creating rooms and spaces*)
 - `j/k` (or rebound keys) to navigate spaces, `Enter` to select
@@ -1022,19 +1027,20 @@ touches the room list (`matrix/room_list_watch.rs`): any invite,
 leave or knock section; in a joined room, our *own* `m.room.member` or a state
 event that changes a row or a space's shape (`m.room.name`, `avatar`,
 `canonical_alias`, `topic`, `create`, `encryption`, `tombstone`,
-`m.space.child`, `m.space.parent`); or `m.direct` / `m.push_rules` account data.
+`m.space.child`, `m.space.parent`); `m.direct` / `m.push_rules` /
+`tel.quark.room_views` account data; or a room's `m.tag` account data.
 Other members' joins and leaves do not count — most state traffic in a busy room
 is exactly that. The event is a bare signal; the frontend debounces it (250ms)
 into `refreshRooms`, which re-reads rooms, spaces and invites and re-renders
 whichever list is showing — **real spaces included**. Before #14 nothing emitted
-the event at all, and a refresh only redrew pseudo-spaces, so a room joined or
+the event at all, and a refresh only redrew the tabs, so a room joined or
 left from another client did not appear until restart. A refresh that finds the
 open room gone (left, kicked) clears the timeline; one that finds the selected
-space gone returns to Home. Refreshes are serialized and coalesced — every
+space — or tab, deleted on another device — gone returns to the first tab. Refreshes are serialized and coalesced — every
 caller's promise settles after a run that *started after its call*, so
 `join → refresh → select` never races an older response.
 
-**Reordering.** In a space's list (not the activity-sorted pseudo-spaces), a room
+**Reordering.** In a space's list (and in any tab — see below), a room
 moves within its section: **Move up / Move down** on its menu (long press on
 touch), `K` / `J` in the room list, or drag it with the mouse
 (`src/ui/room_list_drag.ts` — pointer events, not HTML5 drag-and-drop, which
@@ -1082,6 +1088,146 @@ after the ordered children) is a separate write: if that fails — no permission
 in the space — the room exists and the dialog closes with a warning, while a
 failed creation keeps the dialog open with the error inline.
 
+### Room-list tabs
+
+The entries above and below the spaces on the strip are **tabs**: each one is a
+filter over the joined rooms, plus how to group and sort what it keeps
+(`src/app/room_views.ts`). Four are built in, and the user can add their own.
+
+| Tab | Lists | Default |
+| --- | --- | --- |
+| Home `⌂` | every DM, plus rooms in no space | above spaces; opens the DM canvas on desktop |
+| All Rooms `≡` | every joined room | above spaces |
+| Direct Messages `✉` | rooms marked `m.direct` | below spaces |
+| Group Rooms `#` | rooms in no space that aren't DMs | below spaces |
+
+All Rooms exists because Home opens the DM canvas on desktop: before it, the
+whole list was only on screen at startup, before a space had been picked.
+
+**A tab** has a name and a one- or two-character icon, a place (above or below
+the spaces), and:
+
+- **What it keeps.** Direct messages yes/no, and which other rooms: all, those
+  in no space, those in chosen top-level spaces (subspace rooms included), or
+  none. Then optionally: only rooms with one of these tags, never rooms with
+  these tags, unread only (a mention, or unread and not muted), hide muted.
+  What counts as a DM is the user's `m.direct`, as everywhere else.
+- **How it groups.** No grouping; DMs / rooms; by space (one section per
+  top-level space in strip order, a room in two spaces listed in both, then
+  "Direct messages" and "Other rooms" for what is in none); or by tag
+  (Favourites first, user tags by name, untagged as "Other", Low priority last).
+  A section listing a space keeps the space's right-click menu.
+- **How it sorts**, within each group: recent activity, unread first (mentions,
+  then unread, then the rest, each by activity), name, or **by hand**. Any
+  tab reorders exactly like a space — drag, `J` / `K`, or Move up / down on
+  the room's menu — within one section at a time, and the first move in a tab
+  sorted any other way switches it to by hand, starting from the order it was
+  showing (a toast says so). The order is the tab's own: moving a room in a tab grouped by space never writes that
+  space's `m.space.child` order. Rooms the tab hasn't placed yet go last, by
+  activity. A room the tab hides for now (an unread-only tab) keeps its place.
+- **Home only:** whether it opens the DM canvas on desktop or lists like any
+  other tab. On mobile Home is always a list.
+
+**A shortcut tab** opens one room or DM instead of listing several — for a room
+you want one click away, not inside a space or a list. Only custom tabs can be
+one: the editor's **opens** choice is *a list of rooms* or *one room or DM*,
+and the second swaps the filter, group and sort rows for a room picker (every
+joined room by name, DMs marked) and a **picture** box. Selecting the tab opens
+the room and focuses the timeline — on mobile too, closing the drawer — and the
+room list shows that room alone, with no sort button. The strip draws the
+room's avatar, or for a DM the other person's profile picture (falling back to
+the room's avatar), instead of the icon; the icon stays the fallback, and the
+picture box turns it off. The picture is looked up when the tab first shows and
+again only when the room's avatar changes, not on every message. Badges work as
+for any tab: the room's unread dot or mention count. A tab whose room was left
+stays on the strip and says so when selected; re-pointing the tab being viewed
+opens its new room. Turning a tab into a shortcut starts on the open room, and
+a name still at its default (or the old room's) follows the room, its icon the
+name's initial. **Add as tab** on a room's right-click menu, or `:pintab
+[room-id]` (alias `:tabroom`), makes one in a step, named after the room and
+placed above the spaces; a room that already has one gets that tab shown again
+instead of a second.
+
+Built-in tabs can be edited, hidden and reset, not deleted. Custom tabs can be
+deleted (after a confirmation); their rooms are untouched.
+
+**Where to change them.** `:tabs` (or Settings → General → *room-list tabs*)
+opens the tabs dialog: every tab, hidden ones included, with a show/hide box,
+↑ / ↓ to reorder within its group, and `+ new`; the selected tab's editor saves
+each change as it is made (text fields on Enter or when you leave them, so a
+name is one write). A right-click or long press on a tab gives **Edit tab…**,
+**Hide tab**, **Move up / down**, **New tab…**, and **Reset tab** or **Delete
+tab**. A right-click or long press on the strip's empty space, off every icon,
+gives **New tab…**, **Edit tabs…** and **New space** rather than the webview's
+own Back / Forward / Reload menu. From the keyboard `:newtab [name]`, `:hidetab`, `:resettab` and
+`:deletetab` act on the tab being viewed; Move tab up / down are in the palette.
+A hidden tab comes back from `:tabs`. Hiding the tab being viewed moves to the
+first visible one.
+
+**The room list header** names what is listed: the tab's name (the startup
+list is the first visible tab's), or the space's. For a tab, a sort button
+beside the `+` shows its sort (`recent ▾`, `a–z ▾`, …) and opens a menu of
+every sort and grouping, the current ones ticked, and **Edit tab…**. A space
+has no sort button, because its order is the space's own. `:sort
+recent|unread|name|hand` and `:group none|kind|space|tag` do the same from the
+keyboard, on the tab being viewed.
+
+**Storage.** One global account-data event, `tel.quark.room_views`, so the
+same tabs follow the account to every device:
+
+```json
+{
+  "version": 1,
+  "views": [
+    { "id": "__home__", "label": "Home", "icon": "⌂", "position": "top",
+      "hidden": false, "canvas": true, "dms": true, "rooms": "unspaced",
+      "spaces": [], "tags": [], "exclude_tags": [], "unread_only": false,
+      "hide_muted": false, "group_by": "none", "sort": "recent", "order": [] },
+    { "id": "__view_k3j9x2ab", "label": "Work", "icon": "W", "rooms": "spaces",
+      "spaces": ["!work:example.org"], "group_by": "space", "sort": "manual",
+      "order": ["!b:example.org", "!a:example.org"] },
+    { "id": "__view_p8d2m1zq", "label": "Alice", "icon": "A",
+      "room_id": "!dm:example.org", "avatar": true }
+  ]
+}
+```
+
+The list's order is the strip's order within each place. Built-ins have fixed
+IDs (`__home__`, `__all__`, `__dms__`, `__groups__`); custom tabs are
+`__view_<random>`. A shortcut tab carries `room_id` and `avatar`, and only a
+shortcut writes them; `room_id` is ignored on a built-in and when it isn't a
+room ID (`!…`). A build older than shortcut tabs shows one as a tab listing
+every room. Every field falls back to its default when missing or
+invalid, entries with an unknown ID are dropped, and a built-in the list doesn't
+mention — an account that never saved, or a built-in added by a later build —
+is inserted at its default place, so it appears rather than staying invisible.
+The backend stores the content opaquely (`get_room_views` / `set_room_views`,
+`matrix/room_views.rs`); the frontend owns the schema. A change shows at once
+and is then written, one write at a time (`src/app/view_store.ts`). Reads come
+from the sync store, which hears of a write only when sync echoes it, so until
+the echo (or for a minute, if another device wrote over it) a read that doesn't
+match the pending write is ignored rather than flicking the strip back. A failed
+write puts the previous tabs back and says so.
+
+A write replaces the whole set, so it must start from the account's real one.
+The store is wired to the backend from the start, so the room-list load a
+restored session makes before the UI is bound still reads the tabs. And once a
+session, before its first change, the set is read from the homeserver itself
+(`fetch_room_views`; started early when the UI binds), because the sync store
+can be behind it, as on a new device before its first sync. If that read fails
+the change is refused with an error rather than written over tabs this device
+hasn't seen, and the next change tries again. An empty store never replaces a
+set already seen in the session: nothing writes "no tabs", so empty only means
+the store hasn't heard yet.
+
+**Room tags** (`m.tag` room account data) are what tag filters and grouping
+read; `RoomInfo.tags` carries them. Set them with **Favourite / Unfavourite** on
+the room's menu, `:tag <name>` / `:untag <name>` (`:fav`, `:unfav`), or the
+*Tags* field in Room settings (comma-separated). A bare word is a user tag
+(`work` → `u.work`); `favourite` and `low priority` are the spec's
+`m.favourite` / `m.lowpriority`, which exclude each other — setting one clears
+the other, as in other clients (`set_room_tag`).
+
 ### Vim-Style Navigation
 
 **Modes:**
@@ -1109,7 +1255,7 @@ failed creation keeps the dialog open with the error inline.
 | Global        | `I`           | Open room info                |
 | Global        | `S`           | Set your presence status      |
 | Global        | `?`           | Open settings                 |
-| Room list     | `J` / `K`     | Move the room down / up in its space |
+| Room list     | `J` / `K`     | Move the room down / up in its space or tab (a tab becomes hand-sorted) |
 | Timeline      | `r`           | Reply to selected message     |
 | Timeline      | `e`           | React to selected message (opens the emoji picker) |
 | Timeline      | `t`           | Reply in thread (again: close)|
@@ -1193,8 +1339,10 @@ compose Normal alike — and where the platform has an undo command of its own
 (macOS Edit menu, iOS shake) it arrives as a `beforeinput` `historyUndo`, which
 is cancelled and routed to the same history, so the two can never both apply.
 Because no native undo ever runs, the platform's own redo never has anything to
-redo; redo is the chords and `:redo`. Android has no platform undo at all. None
-of this has an on-screen control (the parity exemption says so).
+redo; redo is the chords, `:redo` and the compose menu. Android has no platform
+undo at all. The only on-screen control is the desktop compose menu's Undo and
+Redo rows ([Context menus](#context-menus)); touch has none (the parity
+exemption says so).
 
 Sending starts a fresh history (`Input.resetValue`). Starting an edit sets the
 draft in the box aside, undo history and all (`Input.setDraftAside`), and gives
@@ -1313,6 +1461,7 @@ handler is now a compile error, not a silent no-op.
 :createroom / :mkroom [name]                   Create a room (opens the dialog)
 :createspace / :mkspace [name]                 Create a space (opens the dialog)
 :debug [cache|$eventId]                        Open the debug viewer
+:inspect / :devtools                          Open the Web Inspector (see Debugging)
 :help                                          Show commands and keybindings
 :join <room-id|alias>                          Join a room or space
 :read [room-id]                                Mark this room as read
@@ -1380,6 +1529,58 @@ behind it (a raw room ID for a name, no topic, member count or encryption
 state) and its timeline is requested for a room the account is not in. The user
 asked to message this person and the invite is that same DM, so accepting it is
 what the action means.
+
+### Context Menus
+
+Right-click (desktop) or long-press (touch) opens Quark's own menu in place of the browser's. Every menu wears the same chrome, deliberately: a menu must read as **menu chrome**, not as the thing it was summoned from, so it stays squared off and keeps a plain `--border-color` edge rather than the compose box's accent-tinted one.
+
+```
+┌──────────────────────────────┐
+│ COMPOSE                  esc │  header bar    — --surface-subtle, accent title
+├──────────────────────────────┤
+│ FORMAT                       │  section strip — --surface-dim, hairline both sides
+│ [B][I][U][S][‖][`]           │  chip row      — formatting toggles
+│ CLIPBOARD                    │
+│ Cut                   Ctrl-x │  item row      — label + shortcut hint
+│ Copy                  Ctrl-c │
+└──────────────────────────────┘
+```
+
+**Contents come from the registry.** Each row is an entry's `menus` facet in `src/app/registry.ts`: label, group, order, and the presentation flags below. `buildMenu` (`src/app/context_menus.ts`) sorts rows by (group, order) and draws a **section header** above each group on surfaces that name their groups (`MENU_SECTIONS`: the message and compose menus), a plain rule between groups elsewhere. Callers pass only behaviour, keyed by action id; an id with no handler is dropped, which is how rows that depend on the target — "Mark as read", the selection rows — come and go. A row can be:
+
+- **greyed rather than omitted** (`whenUnavailable: "disable"`) when its absence would read as a missing feature — Edit and Delete on someone else's message. A caller can also grey a row for the moment (Cut with nothing selected).
+- **destructive** (`danger`), drawn in `--accent-error`.
+- **a chip** (`chip: "B"`): rows in the same group collect into one row of toggles, and the label becomes the tooltip. Chips leave the menu open — formatting is applied more than once per visit.
+
+Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within the chip row, `Enter`/`Space` activates, `Esc` dismisses and returns the caret to wherever it was. Dismissing never runs anything.
+
+**The hint column is the live keymap, and it is live in the menu too.** A row's hint is the action's current binding, so a quarkrc remap shows up in the menu. An open menu holds focus and the app's global keys are suspended while it does, so the menu honours its own hints: right-click a message and press `E` and you get the editor, the same as with the menu closed. Hints are read in keymap syntax — a single character (`E`, `@`, case-sensitive), a chord (`Ctrl-x`, `Ctrl-Shift-v`, folded the way the keymap folds them, Cmd included), or a run of letters (`dd`, which waits for the whole sequence and is abandoned if you navigate instead). Actions the keymap doesn't own — the text field's clipboard keys — carry a fixed `hint` in the registry instead. A hint that names no keystroke (`↗`, the system browser) is documentation. A greyed row still claims its key, so `E` on someone else's message does nothing rather than leaking through.
+
+**Compose menu** — right-click inside the compose box. The only place formatting appears: you are editing text you own.
+
+| Group | Entries |
+|-------|---------|
+| `format` | B / I / U / S / ‖ / ` — one toggle per markdown marker, shown only with a selection. A toggle renders lit when its marker is already applied and strips it on the next press; the `format-*` bindings (`Ctrl-b`/`i`/`u`, `Ctrl-Shift-x`) route through the same toggle. |
+| `clipboard` | Cut, Copy (greyed without a selection), Paste, Paste as plain text. **Paste** does what `Ctrl+V` does — files a file manager copied, then a clipboard image, each staged in the attachment tray, then text. **Paste as plain text** always inserts the text flavour, with markdown metacharacters escaped so it arrives literally. |
+| `selection` | Search web for "…" (system browser, DuckDuckGo), Copy as quote (`> `-prefixed, to the clipboard). Shown only with a selection. |
+| `insert` | Emoji…, GIF…, Attach file…, Mention… (types `@` and opens the member autocomplete). |
+| `draft` | Undo, Redo — the draft's own history ([Compose undo](#compose-undo)), the same as `Ctrl-z` / `Ctrl-Shift-z`; each is greyed when there is nothing to step to. Discard draft — clears the text, staged attachments and a pending reply; one Undo brings the text back. While a message is being edited the row reads **Cancel edit** and does what `Esc` does: the edit is dropped and the draft it set aside comes back, history and all. |
+
+**Message menu** — right-click, long-press, or the hover bar's ⋯. Same shell, no formatting: you are not editing text here.
+
+| Group | Entries |
+|-------|---------|
+| `respond` | Reply, React, Reply in thread |
+| `clipboard` | Copy message text, Copy as quote, Select text (mobile only) |
+| `selection` | Search web for "…", Copy selected text — shown only when text is highlighted **inside that message** |
+| `save` | Save to Photos (mobile only), Save as file — image messages only |
+| `event` | View raw event, Edit, Delete — Edit and Delete are greyed on someone else's message |
+
+A row in the thread panel opens the same message menu without Reply in thread, Edit and Select text: it is already a thread, threads take no edits, and Select text targets the timeline's DOM. Its selection rows work as in the timeline.
+
+The room-list, space-strip, section and overflow menus use the same shell with a header and plain separators.
+
+On touch the menu redocks as a **bottom sheet**: full-width, docked to the viewport edge, 44px rows, sticky header, shortcut hints hidden. Inside the compose field, touch keeps the platform's native selection callout instead — the OS long-press UI is what users expect there — which is why the compose surface counts as pointer reach but not touch reach in the parity model.
 
 ### Room Dialog
 
@@ -1525,6 +1726,8 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 - [x] Room directory & federated room search
 - [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (matrix-sdk event cache, offline) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
 - [x] Spaces: hierarchy display, space-scoped room lists, restricted joins
+- [x] Room-list tabs: built-in and custom, filtered, grouped and sorted; synced as account data
+- [x] Room tags (`m.tag`): favourite, low priority, user tags
 - [x] Threads (m.thread relation) — replies carry media and MSC2530 captions,
       converted by the same code path as the main timeline. Replies *inside* a
       thread are sent as MSC3440 threaded replies (`m.thread` carrying a real
@@ -1558,7 +1761,10 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
       the upload (or the GIF's download), and queued like a message one held
       every message typed after it until the upload finished. Reactions are not
       queued — their order carries no meaning
-- [x] Reactions (m.annotation) — Unicode + custom emoji
+- [x] Reactions (m.annotation) — Unicode + custom emoji. Hovering a chip, in
+      the timeline or the thread panel, lists who reacted with that key, in the
+      same themed card as the read receipts' reader list (at most 15 names,
+      then "and N more"; `src/ui/UserListCard.ts`)
 - [x] Message editing & redaction — an edit re-runs the outgoing formatter, so
       `m.new_content` keeps the HTML `formatted_body` and custom emoji survive
       the edit instead of degrading to literal `:shortcode:` text
@@ -1878,10 +2084,12 @@ On the sending side, the compose box's inline markdown (`src/app/markdown.ts`)
 turns `[label](url)` into `<a href>` in the `formatted_body`, leaving the
 markdown source in `body` as the plain fallback. Only `http(s)`, `mailto` and
 `matrix` targets link; anything else stays literal text. Consecutive lines
-starting with `>` become a `<blockquote>` (inline markdown parsed inside, no
-`<br>` around the block, `>` lines inside a ``` fence left literal). Whenever a message has
-a `formatted_body`, its newlines go out as `<br>`, because other clients render
-that HTML normally and a bare newline would collapse to a space.
+starting with `>` become a `<blockquote>`, whose content is parsed like a
+message of its own, so `> > a` nests (32 levels at most) and a fence can sit in
+a quote; no `<br>` touches the block. Whenever a message has a
+`formatted_body`, its newlines go out as `<br>` — except inside a code block
+(see Code Blocks) — because other clients render that HTML normally and a bare
+newline would collapse to a space.
 
 Activation is a **single capture-phase guard on the document**, not a listener
 per anchor. Left click and middle click both open the URL in the system browser
@@ -1892,6 +2100,76 @@ single-window WebView, so every activation lands in the same place. Anchors with
 `download`, and any non-http(s) href, are left alone. Only the mobile WebView
 gets `target="_blank"` — on desktop it makes wry open the URL itself, which
 alongside `openExternalUrl` opened every link twice.
+
+### Code Blocks
+
+**Sending.** In the compose box, a line of three or more backticks or tildes
+opens a fenced code block, and a line of at least as many of the same
+character closes it, as in CommonMark (`src/app/markdown.ts`). The first word of
+the info string becomes `class="language-<word>"` when it fits
+`[A-Za-z0-9_+#.-]+`. The block goes out as
+`<pre><code class="language-nix">…</code></pre>` with its newlines kept literal,
+and `body` keeps the markdown source. Code, whether a fenced block or a
+`code span`, is never parsed: `**`, `||` and `:shortcode:` (Unicode or custom)
+stay as typed in both bodies, so a Nix lambda `a:b:a+b` doesn't become
+`a🅱️a+b`. A fence can sit in a `>` quote. An unclosed fence runs to the end of
+its container (the message, or the quote it sits in), except a lone opener
+with nothing after it, which stays text. A message that opens with an indented
+fence keeps that indent when the compose box trims it, since the indent is
+what gets stripped from the block's lines.
+
+With the caret inside an open top-level fence, a bare Enter inserts a newline
+instead of sending (Ctrl/Cmd+Enter still sends). While the caret or the end of
+the text is inside one, the shortcode and mention autocompletes stay shut:
+each one claims Enter while it is open, and a completion is written at the end
+of the text. A URL inside code gets no preview card (in bodies up to 8 KB; past
+that the code isn't parsed for it).
+
+**Rendering.** Every surface that renders a `formatted_body` goes through
+`renderFormattedBody`, so the timeline, inline threads, captions, edits and the
+local echo all highlight each `<pre><code class="language-…">` with
+highlight.js (`src/ui/code_highlight.ts`). Only a block that names its language
+is highlighted. There is no auto-detection (Element doesn't auto-detect by
+default either), because guessing paints prose as code. The grammars are a
+curated set of about sixty, and the core and each grammar are lazy chunks
+fetched on first use. Fence names resolve through a static alias table (`sh`,
+`js`, `toml`, `nixos`, `c++`, …). `shell` goes to bash, which is what GitHub
+means by it, rather than to highlight.js's shell-session grammar, which keeps
+`console`. highlight.js 11.12.0's nix grammar drops the first letter of an
+attribute at column 0 (`inputs = {` came out as a plain `i`), so the loader
+patches that rule until upstream fixes it.
+
+Code comes from any room member, and several grammars are quadratic or worse
+on adversarial input: 10 000 characters of `$` labelled `java` take ~750 ms, and
+csharp is cubic on text that looks like generics. So highlighting runs in a
+module Worker (`code_highlight.worker.ts`), one block at a time, against a
+1.5 s deadline. A block that misses it is abandoned, the worker is restarted,
+and the block stays plain for the session. Blocks still in the document are
+served first, and the search for one is bounded, so a backlog left in another
+room can't make every reply rescan it. At most 64 blocks in a body are
+highlighted. Text is capped at 10 000 characters. Output is capped at twice
+the text's length in token nodes (12 000 at most), because grammars that embed
+another one (shell-session, an HTML `<script>`) can build HTML that grows with
+the square of the text: tens of millions of characters, around a gigabyte of
+memory, inside the deadline. A flat cap alone let a message of short blocks
+each amplify just under it. HTML is likewise capped at 40× the text (400 000
+characters at most). Whatever the worker returns is checked on the main thread before
+insertion: token `<span>`s only, over exactly the original text. Where no
+worker can run (it fails to load, errors, or can't import its chunks), an
+in-thread fallback takes over for the session with tighter limits: 1024
+characters, no whitespace or non-whitespace run over 256, and 16 ms of
+highlighting per task. Results are cached by content, so a re-rendered body
+comes back coloured with no flash.
+
+Code blocks wrap rather than scroll sideways. A scrolling `<pre>` would be one
+more native scrollbar for WebKitGTK to paint over dialogs (#32), a sideways
+swipe that opens the room drawer on mobile, and a scroller no key reaches.
+Token colours come from the theme (see Syntax Colours). In an unrevealed
+spoiler, code takes the spoiler's bar instead of its own colours.
+
+The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
+`language-*` tokens with the same charset, so a remote sender can't put
+`hljs-*` or UI classes on code. The spec allows nothing else there anyway.
 
 ### Media Handling
 - Authenticated media download via `/_matrix/client/v1/media/download/`
@@ -2268,6 +2546,30 @@ border = "#333333"
 own_bg = "#1a3a1a"
 count = "#888888"
 
+[colors.syntax]               # code blocks; optional, key by key (see Syntax Colours)
+background = "#0c130c"        # code surface, blocks and inline `code`
+foreground = "#b0b0b0"        # code text no token claims
+border = "#1a3a1a"            # around a block
+comment = "#4e8a5c"
+keyword = "#00ff41"
+string = "#a6ffbc"
+number = "#ffaa00"
+constant = "#ffaa00"          # true / null / symbols
+builtin = "#00c435"
+type = "#6dff93"
+function = "#d4ffe0"
+variable = "#b0b0b0"
+attribute = "#6dff93"         # attrs, properties, keys (Nix `inputs = …`)
+tag = "#00ff41"               # markup tag names, CSS selectors
+operator = "#86c693"
+punctuation = "#6f8f76"
+escape = "#ffaa00"            # `\n` and friends
+meta = "#00aaff"              # preprocessor, decorators, shell prompts
+regexp = "#a6ffbc"
+section = "#00ff41"           # headings, INI/TOML [tables]
+addition = "#00ff41"          # diff +
+deletion = "#ff3333"          # diff -
+
 [typography]
 font_family = "JetBrains Mono, Fira Code, monospace"
 font_size = 14
@@ -2298,6 +2600,63 @@ The mode badge is at least 40px wide and grows to fit a longer `prompt.*_indicat
 
 Themes once had `prompt.symbol`, an input prompt glyph the UI no longer draws. The key is retired: theme files that still set it load as before, and it is ignored.
 
+
+### Syntax Colours
+
+`[colors.syntax]` colours code blocks (see Code Blocks). Its keys are flat on
+purpose: highlight.js names scopes with dots (`title.function_`), and a dotted
+TOML key would build a nested table the loader never reads. Each key is one CSS
+custom property — `background`, `foreground` and `border` become `--code-bg`,
+`--code-fg` and `--code-border`, every other key `K` becomes `--syntax-K` — and
+`base.css` maps highlight.js scopes onto those:
+
+| Key | highlight.js scopes |
+| --- | --- |
+| `comment` | `comment`, `quote` |
+| `keyword` | `keyword`, `template-tag` |
+| `string` | `string`, `code` (markdown) |
+| `number` | `number` |
+| `constant` | `literal`, `symbol`, `variable.constant`, `formula` |
+| `builtin` | `built_in`, `variable.language` (`this`, `self`) |
+| `type` | `type`, `title.class` |
+| `function` | `title`, `title.function` |
+| `variable` | `variable`, `template-variable`, `params` |
+| `attribute` | `attr`, `attribute`, `property`, `selector-attr`, `selector-pseudo` |
+| `tag` | `name`, `selector-tag`, `selector-id`, `selector-class` |
+| `punctuation` | `punctuation`, `tag` (the brackets of a markup tag) |
+| `operator` | `operator` |
+| `escape` | `char.escape` |
+| `meta` | `meta`, `meta.prompt`, `doctag` |
+| `regexp` | `regexp`, `link` |
+| `section` | `section`, `bullet` |
+| `addition` / `deletion` | `addition` / `deletion` (diffs) |
+
+An interpolation (`${…}`, highlight.js `subst`) takes the code foreground, so it
+reads as code inside its string. Tokens change colour only, never size, because
+a block is coloured after its body has laid out. The one exception is
+markdown's emphasis and strong, which are italic and bold: there the style is
+the meaning.
+
+Every key is optional. One a theme leaves out falls back to a colour derived
+from that theme's own palette in `vars.css` (keyword from `accent.primary`,
+string from `accent.success` tinted toward the code foreground, comment a mix
+of foreground and code background, `constant` chained to `number`, and so on),
+so a theme written before code highlighting existed still gets readable tokens,
+light or dark. Unlike palette keys, which keep the previous theme's value when a
+theme omits them, omitted syntax keys are cleared on every switch, so one
+theme's tuned tokens never land on another theme's background. The default
+theme needs one more step: it is never applied at startup, only named, so
+`vars.css`'s bare `:root` carries Phosphor's own table, and the derived
+defaults apply only once `applyTheme` has run (it marks the root with
+`data-theme-applied`).
+
+Every built-in theme ships a full table taken from its scheme's own syntax
+palette and contrast-checked against its code background: at least 4.5:1 for
+every token, 3:1 for comments and punctuation, 7:1 throughout High Contrast. A
+few canonical hexes are shifted in lightness to get there. `share.test.ts`
+holds `src/theme/builtins.ts` to the TOML files; `builtins.parity.test.ts`
+holds `vars.css` to Phosphor's table and checks it derives every key.
+
 ### Built-in Themes
 - **Phosphor** — green-on-black CRT terminal
 - **Amber** — amber phosphor CRT
@@ -2325,13 +2684,13 @@ TOML can't begin with a byte below `0x09` (a document starts with whitespace, a 
 https://quark.tel/theme/#Ae3Uyw3DIAwG4JUINshdogv0hI2z_wilUixMQWmlKrdeQ3j4x3yP0…
 ```
 
-The **dictionary** is Phosphor in canonical TOML, frozen in `src/theme/share_dictionary.ts`. Every theme shares its keys, layout and most values with it, so a full theme comes to about 250 characters instead of about 1,470, short enough to paste into a message or fit in a small QR code (Phosphor itself is 24). The dictionary can never change: a decoder needs the identical bytes, so editing it would break every version-1 link already shared. `share.test.ts` pins it with a link made by an independent encoder (Node's zlib). If schema drift ever makes it compress badly, the fix is a version 2 with its own dictionary, read alongside version 1. Compression uses fflate on both sides, synchronously and in every webview, with no dependence on `CompressionStream`.
+The **dictionary** is Phosphor in canonical TOML, frozen in `src/theme/share_dictionary.ts`. It predates `[colors.syntax]`, so it holds none of that table. A theme without one shares its keys, layout and most values with the dictionary and comes to about 225–290 characters instead of about 1,500, short enough to paste into a message or fit in a small QR code. A syntax table finds nothing in the dictionary to match and compresses only against itself, adding about 200–250 characters: the built-in themes, which all carry one, measure 447–535 (Phosphor 274). The dictionary can never change: a decoder needs the identical bytes, so editing it would break every version-1 link already shared. `share.test.ts` pins it with a link made by an independent encoder (Node's zlib). If schema drift ever makes it compress badly, the fix is a version 2 with its own dictionary, read alongside version 1. Compression uses fflate on both sides, synchronously and in every webview, with no dependence on `CompressionStream`.
 
-Decoders accept a whole link (they use what follows `#`), the standard alphabet, padding and line breaks. They refuse strings over 16 KiB, and stop decompressing past 64 KiB of TOML (the backend's theme-file limit), so a crafted link can't expand into a bomb. The encoder uses fflate's default memory level: raising it only buys a larger hash table (32 MB at `mem: 12`), which a ~1.3 KB theme can't use.
+Decoders accept a whole link (they use what follows `#`), the standard alphabet, padding and line breaks. They refuse strings over 16 KiB, and stop decompressing past 64 KiB of TOML (the backend's theme-file limit), so a crafted link can't expand into a bomb. The encoder uses fflate's default memory level: raising it only buys a larger hash table (32 MB at `mem: 12`), which a ~1.6 KB theme can't use.
 
 The fragment never reaches a server. The address bar is the editor's state: every edit rewrites it, so reloading or sending the link reproduces the theme.
 
-The editor writes **canonical TOML**: every field, in the table and key order of the [structure above](#theme-file-structure) and the files in `/themes/`. Unlike the app's lenient custom-theme loader, the output satisfies the strict Rust `Theme` struct and `validate_theme`. Importing a partial or partly invalid theme fills in or replaces those fields from Phosphor and lists each change — except the fields that say whose theme it is: a missing or blank `meta.name` becomes "Untitled theme" (not "Phosphor", which would pass it off as the built-in), and an invalid `author`/`version` is left out. Integer fields are `u32` in Rust, so values above 4294967295 are rejected.
+The editor writes **canonical TOML**: every field — but the `[colors.syntax]` keys a theme leaves unset, and that table whole when it sets none — in the table and key order of the [structure above](#theme-file-structure) and the files in `/themes/`. Unlike the app's lenient custom-theme loader, the output satisfies the strict Rust `Theme` struct and `validate_theme`. Importing a partial or partly invalid theme fills in or replaces those fields from Phosphor and lists each change — except the fields that say whose theme it is: a missing or blank `meta.name` becomes "Untitled theme" (not "Phosphor", which would pass it off as the built-in), and an invalid `author`/`version` is left out. Unset `[colors.syntax]` keys stay unset rather than taking Phosphor's, so they keep deriving from the palette; the form shows them as "(from palette)", and clearing a key unsets it. Integer fields are `u32` in Rust, so values above 4294967295 are rejected.
 
 Implementation: `src/theme/share.ts` holds a schema mirroring the Rust struct, which drives the TOML output, the validation and the share codec. `src/theme/import.ts` turns pasted text (link, share string or TOML) into a complete theme plus its issues; the editor and the app's importer both use it. `themeToCssVars` in `src/theme/loader.ts` is the single field→CSS mapping, used by both `applyTheme` and the preview. The page is `src/theme-editor/`, built into `docs/theme/` by `pnpm build:theme-editor`. That output is committed like `docs/demo`, so rebuild it after changing either directory.
 
@@ -2383,7 +2742,9 @@ send_key_behavior = "auto"    # auto | enter | newline — what the Enter key do
                               #   newline: always newline (send via button / Ctrl·Cmd+Enter)
                               # A dedicated send button appears on mobile, or whenever
                               # Enter won't send. Also: `:set send_key_behavior=…` and
-                              # Settings → General → Input.
+                              # Settings → General → Input. Whatever the setting, a
+                              # bare Enter inside an open ``` fence inserts a newline
+                              # (see Code Blocks).
 
 [sync]
 timeline_limit = 50           # initial messages to load per room
@@ -2423,6 +2784,9 @@ border = false                # draw the message box border in their color
 
 [user_colors.overrides]       # this device only; beats the color they published
 "@alice:example.org" = "#ff4466"   # #rgb or #rrggbb; invalid entries are dropped on load
+
+[debug]
+devtools = false              # offer the Web Inspector, in a build that has it (see Debugging)
 
 # Keybindings are configured in ~/.config/quark/quarkrc (see Keybinding Configuration)
 # NOT in this file — quarkrc uses vimrc-style syntax for full flexibility
@@ -2471,6 +2835,35 @@ Android updates ship through a **self-hosted F-Droid repository** at `https://qu
 The repo is assembled on every Pages deploy (`pages.yml`): CI downloads the newest published release's `*-android.apk` from GitHub Releases, then `fdroid update` (config in `fdroid/`) generates and signs the package index into the Pages artifact — no APK or index is ever committed to git. Two signing keys are involved: the APK key (`ANDROID_KEYSTORE_*` secrets, signs the app) and the repo key (`FDROID_KEYSTORE_*` secrets, signs the index; its certificate's SHA-256 is the pinned fingerprint users add). If the F-Droid secrets are absent the site deploys without `/fdroid/repo`. App listing metadata (name, description, license) lives in `fdroid/metadata/tel.quark.app.yml`.
 
 The landing page's download section has an Android card (`#android`) with the ways in: an `fdroid.link` link carrying the repo URL and pinned fingerprint (it opens the F-Droid app where one is installed), the repo page `fdroid update` generates at `/fdroid/repo/` (with its QR code, for adding from a desktop browser), the APK on GitHub Releases, and the URL and fingerprint as text for adding by hand. Its format line says the APK is 64-bit ARM (`arm64-v8a`) only, because `release.yml` builds `--target aarch64` — a 32-bit or x86 device finds no compatible app in the repo — so it changes whenever the build's targets do. On Android the hero's download button points at that card rather than at GitHub Releases; on iOS, which has no public build (GitHub Releases carries none), it reads "No iOS build yet" and jumps to the download section. The fingerprint is hardcoded in `docs/index.html`; it can only change if the repo key is rotated, which the key-custody note in `fdroid/config.yml` rules out.
+
+---
+
+## Debugging
+
+**The debug viewer** (`:debug`, a message's *View raw event*) shows a room's state
+events, one event's raw JSON, or the event cache, in every build.
+
+**The Web Inspector** (WebKit's developer tools) depends on the build:
+
+| Build | Inspector | Settings → General → Debug |
+| --- | --- | --- |
+| Debug (`pnpm tauri dev`) | always on | says so |
+| Release with the `devtools` feature, Linux | on while `[debug] devtools` is | a *Developer tools* checkbox |
+| Release with the `devtools` feature, macOS / Windows | always on | says so |
+| Release (installers, the default Nix package) | none | says how to get one |
+
+`devtools` is a feature of the `quark` crate (it enables Tauri's) and is never
+in a shipped installer. The Nix package builds it with `withDevtools = true`
+(`quark.override { withDevtools = true; }`). The Linux switch is WebKitGTK's
+`enable-developer-extras`, which is what puts *Inspect Element* in the
+webview's right-click menu (`src-tauri/src/devtools.rs`). Saving the setting
+applies at once, and turning it off closes an open inspector. `:inspect` (or
+*[open inspector]* under Debug) opens it on a build that allows it, and
+otherwise says why not. `:set devtools=true|false` sets it from `quarkrc`.
+
+Quark's own right-click menus (rooms, tabs, spaces, the strip, messages)
+replace the webview's, so *Inspect Element* shows only where Quark has no menu.
+Use `:inspect` and the inspector's element picker for the rest.
 
 ---
 
@@ -2551,12 +2944,14 @@ quark/
 │   │   ├── DialogBase.ts     # Shared dialog chrome: overlay, header, Esc, form rows
 │   │   ├── PickerBase.ts     # Shared picker overlay + keymap-driven SelectionList
 │   │   ├── RoomList.ts       # Room list panel
+│   │   ├── TabsDialog.ts     # Room-list tabs: show, hide, order, edit
 │   │   ├── Timeline.ts       # Message rendering
 │   │   ├── MessageRow.ts     # Single message (text, images, emoji)
 │   │   ├── ReplyPreview.ts   # Inline reply rendering
 │   │   ├── ThreadView.ts     # Thread panel (the open thread, in the timeline)
 │   │   ├── thread_split.ts   # Parts the room around the thread panel (paint only)
 │   │   ├── Reactions.ts      # Reaction bar
+│   │   ├── UserListCard.ts   # Hover card listing readers / who reacted
 │   │   ├── Input.ts          # Compose bar with mode indicator
 │   │   ├── EmojiPicker.ts    # The emoji picker overlay (compose + reactions; sticker/GIF tabs)
 │   │   ├── EmojiBrowser.ts   # Its emoji tab: search, category bar, grid

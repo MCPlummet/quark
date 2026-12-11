@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "quark"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "ammonia",
  "chrono",
@@ -4604,6 +4604,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webkit2gtk",
  "wiremock",
  "wl-clipboard-rs",
  "x11-clipboard",

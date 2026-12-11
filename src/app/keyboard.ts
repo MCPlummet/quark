@@ -6,6 +6,13 @@ import { registerDefaultBindings, liveSequences } from "./registry.js";
 import { currentAvailability } from "./availability.js";
 import { buildMenu } from "./context_menus.js";
 import { initSaveTargets, savableMediaForEvent, saveMedia, saveMenuHandlers, type SavableMedia } from "./media_save.js";
+import {
+  FORMAT_MARKERS,
+  asQuote,
+  composeMenuHandlers,
+  copyToClipboard,
+  searchWebRow,
+} from "./compose_menu.js";
 import { ComposeNormalEditor } from "../vim/compose_normal.js";
 import { modalManager } from "../ui/ModalManager.js";
 import type { AppComponents } from "../ui/App.js";
@@ -22,6 +29,8 @@ import {
   openSpaceSettings,
   openDebugViewer,
   openDebugViewerForEvent,
+  openInspector,
+  resolveDisplayName,
   openPinnedMessages,
   openSearch,
   openRoomDirectory,
@@ -61,11 +70,22 @@ import {
   declineInvite,
   openCreateRoom,
   createRoomFromForm,
-  applySpaceOrder,
+  applySectionOrder,
   moveRoomInSpace,
   canMoveRoom,
   roomForReorder,
+  bindRoomViews,
+  openTabEditor,
+  createTab,
+  hideTab,
+  deleteTab,
+  setTag,
+  roomTags,
+  knownTags,
 } from "./actions.js";
+import { bindRoomListHeader, currentTabId, pinRoomTab, resetTab, tabSortMenu, withCurrentTab } from "./actions/views.js";
+import { canMoveView, defaultViewId, getView, moveView } from "./view_store.js";
+import { FAVOURITE_TAG, isBuiltinView } from "./room_views.js";
 import { AppState } from "./state.js";
 import { resolveComposeSubmit } from "./compose_submit.js";
 import { setupTypingNotices, typingNotifier } from "./typing.js";
@@ -98,7 +118,7 @@ import {
 import type { CustomEmojiPack } from "../ui/emoji_catalog.js";
 import { findLoadedEvent } from "./actions/threads.js";
 import { onMobileChange, isMobile } from "./mobile.js";
-import { effectiveSendOnEnter, shouldShowSendButton } from "./send_behavior.js";
+import { autocompleteAllowed, enterSends, shouldShowSendButton } from "./send_behavior.js";
 import { showToast, showError } from "../ui/NotificationToast.js";
 import { runUpdateCheck } from "./update_check.js";
 import { filterShortcodes, type ShortcodeEntry } from "../ui/ShortcodePreview.js";
@@ -346,20 +366,13 @@ export function dispatchAction(action: string, components: AppComponents): void 
 
     // Markdown wrappers. Previously a hardcoded chord ladder in
     // handleInsertKeydown; they are actions now so a quarkrc can move them.
+    // They toggle rather than always wrap, which keeps a chord in step with the
+    // compose menu's chips: those render lit when the marker is already on.
     case "format-bold":
-      input.wrapSelection("**");
-      break;
-
     case "format-italic":
-      input.wrapSelection("*");
-      break;
-
     case "format-underline":
-      input.wrapSelection("__");
-      break;
-
     case "format-strikethrough":
-      input.wrapSelection("~~");
+      input.toggleWrap(FORMAT_MARKERS[action].marker);
       break;
 
     case "compose-undo":
@@ -410,6 +423,31 @@ export function dispatchAction(action: string, components: AppComponents): void 
       break;
     }
 
+    case "move-tab-up":
+    case "move-tab-down":
+      withCurrentTab((id) => moveView(id, action === "move-tab-up" ? -1 : 1));
+      break;
+
+    case "open-tabs":
+      openTabEditor(currentTabId() ?? undefined);
+      break;
+
+    case "new-tab":
+      createTab();
+      break;
+
+    case "hide-tab":
+      withCurrentTab(hideTab);
+      break;
+
+    case "reset-tab":
+      withCurrentTab(resetTab);
+      break;
+
+    case "delete-tab":
+      withCurrentTab(deleteTab);
+      break;
+
     case "open-sticker-picker":
       modeManager.transition(Mode.Insert);
       input.focus();
@@ -425,6 +463,10 @@ export function dispatchAction(action: string, components: AppComponents): void 
 
     case "edit-status":
       editStatus();
+      break;
+
+    case "open-devtools":
+      void openInspector();
       break;
 
     case "help":
@@ -532,6 +574,15 @@ async function refreshRoomMembers(): Promise<void> {
 }
 
 // extractMentionQuery lives in ./autocomplete_query.ts (pure, unit-tested).
+
+/**
+ * Whether the autocompletes may open for the compose field as it stands — not
+ * with the caret, or the end of the text, in an open ``` fence
+ * (send_behavior.autocompleteAllowed).
+ */
+function autocompleteAllowedIn(field: HTMLTextAreaElement): boolean {
+  return autocompleteAllowed(field.value, field.selectionStart ?? field.value.length);
+}
 
 // ── Text-select submode keyboard handler ──────────────────────────────────────
 
@@ -890,6 +941,15 @@ function submitComposeBox(components: AppComponents): void {
 
 function handleInsertKeydown(e: KeyboardEvent, components: AppComponents): void {
   const { input, shortcodePreview, mentionPreview } = components;
+  const field = input.getFieldElement();
+
+  // A popup opened outside a fence stays open if the caret is then clicked
+  // into one (no input event to close it), and would turn the Enter meant as a
+  // newline into a completion. Close it first.
+  if ((mentionPreview.isVisible() || shortcodePreview.isVisible()) && !autocompleteAllowedIn(field)) {
+    mentionPreview.hide();
+    shortcodePreview.hide();
+  }
 
   // Mention autocomplete intercepts first
   if (mentionPreview.isVisible()) {
@@ -923,15 +983,16 @@ function handleInsertKeydown(e: KeyboardEvent, components: AppComponents): void 
 
   // Enter → send message, reply, or commit an inline edit. Ctrl/Cmd+Enter always
   // sends (a send affordance when Enter inserts a newline). A bare Enter sends
-  // only when the send-key behavior says so (see app/send_behavior.ts); otherwise
-  // it falls through so the textarea inserts a newline.
+  // only when the send-key behavior says so and the caret isn't inside an open
+  // ``` fence (see app/send_behavior.ts); otherwise it falls through so the
+  // textarea inserts a newline.
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     submitComposeBox(components);
     return;
   }
   if (e.key === "Enter" && !e.shiftKey) {
-    if (effectiveSendOnEnter()) {
+    if (enterSends(field.value, field.selectionStart ?? field.value.length)) {
       e.preventDefault();
       submitComposeBox(components);
     }
@@ -949,7 +1010,6 @@ function handleInsertKeydown(e: KeyboardEvent, components: AppComponents): void 
 
   // If focus escaped the compose box (e.g. user clicked elsewhere), redirect
   // printable characters back to it so typing always works in Insert mode.
-  const field = input.getFieldElement();
   if (document.activeElement !== field && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     // As typing, so it groups with the keystrokes around it for undo (#117).
@@ -1167,11 +1227,14 @@ export function setupKeyboard(components: AppComponents): void {
    * core — reply, react, copy, view source, save, delete — and only the
    * entries in `surfaceOnly` differ; buildMenu leaves out any entry without a
    * handler. Two copies of the core used to sit side by side, free to drift.
+   * `selection` is any text highlighted inside that message, which is what
+   * offers the selection rows.
    */
   const showMessageMenu = (
     eventId: string,
     x: number,
     y: number,
+    selection: string,
     surfaceOnly: { "open-thread"?: () => void; "edit"?: () => void; "select-message-text"?: () => void },
   ): void => {
     const evt = findLoadedEvent(eventId);
@@ -1181,6 +1244,7 @@ export function setupKeyboard(components: AppComponents): void {
     // through here, so this is the single place that gives finger-input users
     // a way to edit or delete.
     const ctx = currentAvailability({ selectedMessageId: eventId, selectedMessageIsOwn: isOwn });
+    const sender = evt ? resolveDisplayName(evt.sender) : "";
     contextMenu.show(x, y, buildMenu("message", ctx, {
       "reply": () => {
         if (!evt) return;
@@ -1188,25 +1252,29 @@ export function setupKeyboard(components: AppComponents): void {
         input.focus();
       },
       "react": () => openReactionPicker(eventId),
-      "copy-message": () => {
-        void navigator.clipboard.writeText(evt?.body ?? "");
-      },
+      "copy-message": () => copyToClipboard(evt?.body ?? "", "Copied message"),
+      "copy-as-quote": () => copyToClipboard(asQuote(evt?.body ?? ""), "Copied as quote"),
+      // Selection rows: only when text inside this message is highlighted.
+      "search-web": selection ? searchWebRow(selection) : undefined,
+      "copy-selection": selection
+        ? () => copyToClipboard(selection, "Copied selection")
+        : undefined,
       "view-raw-event": () => void openDebugViewerForEvent(eventId),
       // Image messages only, and Photos only where there is a photo library —
       // which is why these are withheld rather than registry requirements.
       ...saveMenuHandlers(evt),
       "redact": () => void redactMessage(eventId),
       ...surfaceOnly,
-    }));
+    }), { title: sender ? `message · ${sender}` : "message" });
   };
 
   // In the thread panel, minus what doesn't apply there: opening a thread (it
   // is one), editing (not supported in threads) and the touch text-selection
   // row (it targets the timeline's DOM).
-  threadView.onContextMenu((eventId, x, y) => showMessageMenu(eventId, x, y, {}));
+  threadView.onContextMenu((eventId, x, y, selection) => showMessageMenu(eventId, x, y, selection, {}));
 
   // Right-click / long-press context menu for messages
-  timeline.onContextMenu((eventId, x, y) => showMessageMenu(eventId, x, y, {
+  timeline.onContextMenu((eventId, x, y, selection) => showMessageMenu(eventId, x, y, selection, {
     "open-thread": () => void openThread(eventId),
     // Mobile only. On desktop you select text by dragging, so the row would
     // be noise; withholding the handler is what keeps it out of the menu.
@@ -1226,6 +1294,15 @@ export function setupKeyboard(components: AppComponents): void {
       input.focus();
     },
   }));
+
+  // Right-click inside the compose box — formatting, clipboard, insert, draft.
+  input.onContextMenu((x, y) => {
+    contextMenu.show(
+      x, y,
+      buildMenu("compose", currentAvailability(), composeMenuHandlers(input)),
+      { title: "compose" },
+    );
+  });
 
   // Right-click context menu for rooms in the room list
   roomList.onContextMenu((roomId, x, y) => {
@@ -1254,7 +1331,15 @@ export function setupKeyboard(components: AppComponents): void {
       // Only inside a space's list, and only where there's somewhere to go.
       "move-room-up": canMoveRoom(roomId, -1) ? () => void moveRoomInSpace(roomId, -1) : undefined,
       "move-room-down": canMoveRoom(roomId, 1) ? () => void moveRoomInSpace(roomId, 1) : undefined,
-    }));
+      // Exactly one of the pair applies, as with mute.
+      "favourite-room": roomTags(roomId).includes(FAVOURITE_TAG)
+        ? undefined
+        : () => void setTag(roomId, FAVOURITE_TAG, true),
+      "unfavourite-room": roomTags(roomId).includes(FAVOURITE_TAG)
+        ? () => void setTag(roomId, FAVOURITE_TAG, false)
+        : undefined,
+      "pin-room-tab": () => void pinRoomTab(roomId),
+    }), { title: room?.name ? `room · ${room.name}` : "room" });
   });
 
   // Right-click context menu for subspace section labels in the room list
@@ -1262,7 +1347,7 @@ export function setupKeyboard(components: AppComponents): void {
     contextMenu.show(x, y, buildMenu("section", currentAvailability({ spaceId }), {
       "open-space-settings": () => void openSpaceSettings(spaceId),
       "create-room": () => void openCreateRoom({ kind: "room", parentSpaceId: spaceId }),
-    }));
+    }), { title: "space" });
   });
 
   // Mobile top bar's ⋮ menu — the room-scoped chrome the hidden desktop header
@@ -1284,7 +1369,7 @@ export function setupKeyboard(components: AppComponents): void {
             ? { "mute-room": () => toggleMute(id, true) }
             : {};
       })(),
-    }));
+    }), { title: "room" });
   });
 
   // Right-click context menu for spaces in the space strip
@@ -1293,7 +1378,44 @@ export function setupKeyboard(components: AppComponents): void {
       "open-space-settings": () => void openSpaceSettings(spaceId),
       "create-room": () => void openCreateRoom({ kind: "room", parentSpaceId: spaceId }),
       "create-space": () => void openCreateRoom({ kind: "space", parentSpaceId: spaceId }),
+    }), { title: "space" });
+  });
+
+  // Right-click (or long press) on a room-list tab.
+  spaceStrip.onViewContextMenu((viewId, x, y) => {
+    const view = getView(viewId);
+    if (!view) return;
+    const builtin = isBuiltinView(viewId);
+    contextMenu.show(x, y, buildMenu("tab", currentAvailability(), {
+      "open-tabs": () => openTabEditor(viewId),
+      "hide-tab": () => hideTab(viewId),
+      "move-tab-up": canMoveView(viewId, -1) ? () => void moveView(viewId, -1) : undefined,
+      "move-tab-down": canMoveView(viewId, 1) ? () => void moveView(viewId, 1) : undefined,
+      "new-tab": () => createTab(),
+      "reset-tab": builtin ? () => resetTab(viewId) : undefined,
+      "delete-tab": builtin ? undefined : () => void deleteTab(viewId),
     }));
+  });
+
+  // Right-click (or long press) on the strip's empty space.
+  spaceStrip.onStripContextMenu((x, y) => {
+    contextMenu.show(x, y, buildMenu("strip", currentAvailability(), {
+      "new-tab": () => createTab(),
+      "open-tabs": () => openTabEditor(currentTabId() ?? undefined),
+      "create-space": () => void openCreateRoom({ kind: "space", parentSpaceId: null }),
+    }));
+  });
+
+  // The tabs dialog's delete asks first, like the menu's.
+  components.tabsDialog.onDelete((viewId) => void deleteTab(viewId));
+  components.tabsDialog.setKnownTags(knownTags);
+  bindRoomViews();
+
+  // The room list header: what is listed, and for a tab its sort menu.
+  bindRoomListHeader();
+  roomList.onSortClick((x, y) => {
+    const viewId = currentTabId() ?? defaultViewId();
+    contextMenu.show(x, y, tabSortMenu(viewId));
   });
 
   // The room list header's `+`: new room / new space / directory.
@@ -1302,14 +1424,14 @@ export function setupKeyboard(components: AppComponents): void {
       "create-room": () => void openCreateRoom({ kind: "room" }),
       "create-space": () => void openCreateRoom({ kind: "space", parentSpaceId: null }),
       "open-directory": () => openRoomDirectory(),
-    }));
+    }), { title: "create" });
   });
 
   // The `+` closing the space strip's list.
   spaceStrip.onCreateSpaceClick(() => void openCreateRoom({ kind: "space", parentSpaceId: null }));
 
-  // Drag-to-reorder within a space's section.
-  roomList.onReorder((spaceId, roomIds) => void applySpaceOrder(spaceId, roomIds));
+  // Drag-to-reorder within a space's section, or a hand-sorted tab's.
+  roomList.onReorder((orderKey, roomIds) => void applySectionOrder(orderKey, roomIds));
 
   // Invites: the status line's button and count, and the dialog's answers.
   const { statusBar, invitesDialog, createRoomDialog } = components;
@@ -1555,6 +1677,13 @@ export function setupKeyboard(components: AppComponents): void {
 
   input.onInput((value) => {
     if (modeManager.current !== Mode.Insert) return;
+
+    // No autocomplete in a ``` fence (see autocompleteAllowedIn).
+    if (!autocompleteAllowedIn(input.getFieldElement())) {
+      mentionPreview.hide();
+      shortcodePreview.hide();
+      return;
+    }
 
     // Mention autocomplete (@name) — takes precedence over shortcodes if active
     const mentionQuery = extractMentionQuery(value);

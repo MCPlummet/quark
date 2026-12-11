@@ -517,6 +517,39 @@ pub async fn get_rooms(
     crate::matrix::rooms::get_rooms(&client, &recency).await
 }
 
+/// The account's room-list tab definitions (`tel.quark.room_views`), or null.
+#[tauri::command]
+pub async fn get_room_views(state: State<'_, MatrixState>) -> Result<serde_json::Value, String> {
+    let client = get_client(&state)?;
+    Ok(crate::matrix::room_views::get_room_views(&client).await)
+}
+
+/// The account's tab definitions as the homeserver has them, or null. A
+/// request; the view store makes it once before its first write.
+#[tauri::command]
+pub async fn fetch_room_views(state: State<'_, MatrixState>) -> Result<serde_json::Value, String> {
+    let client = get_client(&state)?;
+    crate::matrix::room_views::fetch_room_views(&client).await
+}
+
+#[tauri::command]
+pub async fn set_room_views(state: State<'_, MatrixState>, content: serde_json::Value) -> Result<(), String> {
+    let client = get_client(&state)?;
+    crate::matrix::room_views::set_room_views(&client, &content).await
+}
+
+/// Add (`on`) or remove one `m.tag` on a room.
+#[tauri::command]
+pub async fn set_room_tag(
+    state: State<'_, MatrixState>,
+    room_id: String,
+    tag: String,
+    on: bool,
+) -> Result<(), String> {
+    let client = get_client(&state)?;
+    crate::matrix::room_views::set_room_tag(&client, &room_id, &tag, on).await
+}
+
 /// Resolve the existing DM room shared with `user_id` from the account's
 /// `m.direct` mapping, or `None` when there is none to open.
 ///
@@ -2877,6 +2910,7 @@ pub async fn get_app_config(
 /// `[user_colors.overrides]` is kept as stored: `set_user_color_override` owns it.
 #[tauri::command]
 pub async fn set_app_config(
+    app: tauri::AppHandle,
     config_state: State<'_, Mutex<AppConfig>>,
     cache_state: State<'_, CacheState>,
     paths: State<'_, crate::Paths>,
@@ -2890,11 +2924,30 @@ pub async fn set_app_config(
     let next = apply_whole_config(&guard, config);
     save_app_config_to(&path, &next)?;
     let new_cache_mb = next.media.cache_size_mb;
+    let devtools = next.debug.devtools;
     *guard = next;
     drop(guard);
     // Sync MediaCache size limit in case it changed.
     let _ = cache_state.0.set_max_size_mb(new_cache_mb);
+    crate::devtools::apply(&app, devtools);
     Ok(())
+}
+
+/// What this build can do with the Web Inspector: `always`, `toggle` (with
+/// `[debug] devtools`), or `none`.
+#[tauri::command]
+pub fn get_devtools_support() -> crate::devtools::DevtoolsSupport {
+    crate::devtools::SUPPORT
+}
+
+/// Open the Web Inspector, or say why this build or setting can't.
+#[tauri::command]
+pub fn open_devtools(
+    app: tauri::AppHandle,
+    config_state: State<'_, Mutex<AppConfig>>,
+) -> Result<(), String> {
+    let setting = config_state.lock().map_err(|_| "App config lock poisoned")?.debug.devtools;
+    crate::devtools::open(&app, setting)
 }
 
 /// Set (or, with `None`, remove) this device's local color for another user

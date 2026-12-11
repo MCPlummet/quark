@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { RoomInfo, SpaceChild } from "../ipc/types.js";
 import { AppState } from "./state.js";
+import { parseViews } from "./room_views.js";
 import {
   bindSpaceBadges,
   buildSpaceMembership,
@@ -51,7 +52,7 @@ function badges(
   { currentRoomId = null as string | null, spaceRoomIds = null as Set<string> | null } = {},
 ) {
   const inSpaces = spaceRoomIds ?? new Set(Object.values(spaceMembers).flat());
-  return computeSpaceBadges({ rooms, spaceMembers, spaceRoomIds: inSpaces, currentRoomId });
+  return computeSpaceBadges({ rooms, spaceMembers, spaceRoomIds: inSpaces, currentRoomId, views: parseViews(null) });
 }
 
 describe("computeSpaceBadges", () => {
@@ -301,13 +302,13 @@ describe("bindSpaceBadges", () => {
     unbind();
   });
 
-  it("lights a DM that is also in a space in the space, Home and DMs — not Group Rooms", () => {
+  it("lights a DM that is also in a space in the space, All Rooms, Home and DMs — not Group Rooms", () => {
     AppState.set("spaceRoomIds", ["!d"]);
     AppState.set("spaceMembers", { [S]: ["!d"] });
     AppState.set("roomListCache", [room("!d", { unread: 1, is_direct: true })]);
     const strip = fakeStrip();
     const unbind = bindSpaceBadges(strip);
-    expect([...strip.last()!.keys()].sort()).toEqual([S, "__dms__", "__home__"].sort());
+    expect([...strip.last()!.keys()].sort()).toEqual([S, "__all__", "__dms__", "__home__"].sort());
     unbind();
   });
 
