@@ -117,6 +117,9 @@ tauri-plugin-single-instance = "2"
 # target_os); the command returns nothing on other platforms.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# The handlers tauri-plugin-shell's `open` uses, started by `desktop_open`
+# without Quark's LD_LIBRARY_PATH. Same major as the plugin's copy.
+open = "5"
 wl-clipboard-rs = "0.9"
 x11-clipboard = "0.9"
 

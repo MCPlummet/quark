@@ -4874,6 +4874,7 @@ dependencies = [
  "matrix-sdk",
  "matrix-sdk-base",
  "mime",
+ "open",
  "percent-encoding",
  "rand 0.8.5",
  "reqwest 0.12.28",

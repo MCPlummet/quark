@@ -8,6 +8,8 @@ pub mod apns;
 pub mod clipboard_files;
 pub mod commands;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod desktop_open;
 pub mod events;
 pub mod gif;
 #[cfg(not(target_os = "android"))]
