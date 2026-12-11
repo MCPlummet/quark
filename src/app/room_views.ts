@@ -9,6 +9,8 @@
 // so it follows the account across devices. The backend treats that content as
 // opaque; this module owns its schema, and parses it defensively — another
 // device running a newer build may have written fields this one doesn't know.
+// A write replaces the whole event, so what this build can't read is kept
+// (`RetainedViews`, `RoomView.extra`) and written back unchanged.
 //
 // Pure: no DOM, no IPC, no AppState. `view_store.ts` holds the live set.
 
@@ -91,6 +93,11 @@ export interface RoomView {
    * a DM, the other person's profile picture. The icon stays the fallback.
    */
   avatar: boolean;
+  /**
+   * Stored keys this build doesn't know, from a newer build: written back as
+   * they came so editing the tab here doesn't erase them. Absent when none.
+   */
+  extra?: Record<string, unknown>;
 }
 
 export const HOME_VIEW_ID = "__home__";
@@ -98,7 +105,16 @@ export const ALL_VIEW_ID = "__all__";
 export const DMS_VIEW_ID = "__dms__";
 export const GROUPS_VIEW_ID = "__groups__";
 
-/** Account-data schema version this build writes. */
+/**
+ * Account-data schema version this build writes. A build doesn't change a set
+ * stored with a higher version (`RetainedViews.version`).
+ *
+ * New keys and new entries need no bump: older builds keep what they can't read
+ * and write it back. Bump it for a change an older build would get wrong when
+ * it writes the set back: a new value for an existing key (an older build reads
+ * an unknown `sort` as the default and saves that), or an existing key changing
+ * meaning.
+ */
 export const VIEWS_VERSION = 1;
 
 const BASE: Omit<RoomView, "id" | "label" | "icon" | "position"> = {
@@ -196,6 +212,12 @@ const text = (v: unknown, fallback: string, max: number): string => {
   return [...v.trim()].slice(0, max).join("");
 };
 
+/** The keys a stored view has in this build's schema (see `serializeView`). */
+const KNOWN_VIEW_KEYS: ReadonlySet<string> = new Set([
+  "id", "label", "icon", "position", "hidden", "canvas", "dms", "rooms", "spaces", "tags",
+  "exclude_tags", "unread_only", "hide_muted", "group_by", "sort", "order", "room_id", "avatar",
+]);
+
 /** One stored view over its defaults. Null when the entry is unusable. */
 function parseView(raw: unknown): RoomView | null {
   if (!raw || typeof raw !== "object") return null;
@@ -204,7 +226,9 @@ function parseView(raw: unknown): RoomView | null {
   const base = builtinView(r.id) ?? (r.id.startsWith("__view_") ? newViewWithId(r.id) : null);
   if (!base) return null; // an unknown built-in, from a newer build
   const custom = !isBuiltinView(base.id);
+  const extra = Object.fromEntries(Object.entries(r).filter(([k]) => !KNOWN_VIEW_KEYS.has(k)));
   return {
+    ...(Object.keys(extra).length ? { extra } : {}),
     id: base.id,
     label: text(r.label, base.label, 64),
     icon: text(r.icon, base.icon, 2),
@@ -239,14 +263,48 @@ function newViewWithId(id: string): RoomView {
  * a new built-in shows up rather than staying invisible until "reset".
  */
 export function parseViews(content: unknown): RoomView[] {
-  const stored = content && typeof content === "object" ? (content as Record<string, unknown>).views : undefined;
+  return parseStoredViews(content).views;
+}
+
+/**
+ * What a stored set holds that this build can't use, kept so that writing the
+ * set back doesn't erase it for the devices that can.
+ */
+export interface RetainedViews {
+  /** The stored schema version. Above `VIEWS_VERSION`, this build must not write. */
+  version: number;
+  /** Top-level keys besides `version` and `views`. */
+  top: Record<string, unknown>;
+  /**
+   * Entries this build can't read (a built-in added by a newer build, say),
+   * each with the ID of the view it followed (null: it came first).
+   */
+  entries: { after: string | null; raw: Record<string, unknown> }[];
+}
+
+export const NO_RETAINED: RetainedViews = Object.freeze({ version: VIEWS_VERSION, top: {}, entries: [] });
+
+/** `parseViews`, plus what the set holds that this build can't use. */
+export function parseStoredViews(content: unknown): { views: RoomView[]; retained: RetainedViews } {
+  const obj = content && typeof content === "object" && !Array.isArray(content) ? (content as Record<string, unknown>) : {};
+  const stored = obj.views;
   const out: RoomView[] = [];
   const seen = new Set<string>();
+  const retained: RetainedViews = {
+    version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : VIEWS_VERSION,
+    top: Object.fromEntries(Object.entries(obj).filter(([k]) => k !== "version" && k !== "views")),
+    entries: [],
+  };
   for (const raw of Array.isArray(stored) ? stored : []) {
     const v = parseView(raw);
-    if (v && !seen.has(v.id)) {
+    if (v) {
+      if (seen.has(v.id)) continue;
       out.push(v);
       seen.add(v.id);
+    } else if (isUnknownEntry(raw) && !seen.has(raw.id)) {
+      // Not garbage, just not this build's: keep it where it was.
+      retained.entries.push({ after: out.length ? out[out.length - 1].id : null, raw });
+      seen.add(raw.id);
     }
   }
   BUILTIN_VIEWS.forEach((b, i) => {
@@ -257,33 +315,51 @@ export function parseViews(content: unknown): RoomView[] {
     out.splice(at, 0, cloneView(b));
     seen.add(b.id);
   });
-  return out;
+  return { views: out, retained };
 }
 
-/** The account-data content for a set of views. */
-export function serializeViews(views: RoomView[]): Record<string, unknown> {
+/** An entry from a newer build: shaped like a view, with an ID this build doesn't know. */
+function isUnknownEntry(raw: unknown): raw is Record<string, unknown> & { id: string } {
+  return !!raw && typeof raw === "object" && !Array.isArray(raw)
+    && typeof (raw as Record<string, unknown>).id === "string" && isViewId((raw as { id: string }).id);
+}
+
+/** One view's stored form. Keys a newer build added go back as they came. */
+function serializeView(v: RoomView): Record<string, unknown> {
   return {
-    version: VIEWS_VERSION,
-    views: views.map((v) => ({
-      id: v.id,
-      label: v.label,
-      icon: v.icon,
-      position: v.position,
-      hidden: v.hidden,
-      ...(v.id === HOME_VIEW_ID ? { canvas: v.canvas } : {}),
-      dms: v.dms,
-      rooms: v.rooms,
-      spaces: v.spaces,
-      tags: v.tags,
-      exclude_tags: v.excludeTags,
-      unread_only: v.unreadOnly,
-      hide_muted: v.hideMuted,
-      group_by: v.groupBy,
-      sort: v.sort,
-      order: v.order,
-      ...(v.roomId ? { room_id: v.roomId, avatar: v.avatar } : {}),
-    })),
+    ...v.extra,
+    id: v.id,
+    label: v.label,
+    icon: v.icon,
+    position: v.position,
+    hidden: v.hidden,
+    ...(v.id === HOME_VIEW_ID ? { canvas: v.canvas } : {}),
+    dms: v.dms,
+    rooms: v.rooms,
+    spaces: v.spaces,
+    tags: v.tags,
+    exclude_tags: v.excludeTags,
+    unread_only: v.unreadOnly,
+    hide_muted: v.hideMuted,
+    group_by: v.groupBy,
+    sort: v.sort,
+    order: v.order,
+    ...(v.roomId ? { room_id: v.roomId, avatar: v.avatar } : {}),
   };
+}
+
+/**
+ * The account-data content for a set of views. `retained` (from
+ * `parseStoredViews`) puts back what this build couldn't read: each unknown
+ * entry after the view it followed, or at the end if that view is gone.
+ */
+export function serializeViews(views: RoomView[], retained: RetainedViews = NO_RETAINED): Record<string, unknown> {
+  const ids = new Set(views.map((v) => v.id));
+  const placed = (after: string | null) => retained.entries.filter((e) => e.after === after).map((e) => e.raw);
+  const out: Record<string, unknown>[] = [...placed(null)];
+  for (const v of views) out.push(serializeView(v), ...placed(v.id));
+  out.push(...retained.entries.filter((e) => e.after !== null && !ids.has(e.after)).map((e) => e.raw));
+  return { ...retained.top, version: VIEWS_VERSION, views: out };
 }
 
 /** Views in strip order: the top ones, then the bottom ones, each in list order. */

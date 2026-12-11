@@ -1198,9 +1198,20 @@ IDs (`__home__`, `__all__`, `__dms__`, `__groups__`); custom tabs are
 shortcut writes them; `room_id` is ignored on a built-in and when it isn't a
 room ID (`!…`). A build older than shortcut tabs shows one as a tab listing
 every room. Every field falls back to its default when missing or
-invalid, entries with an unknown ID are dropped, and a built-in the list doesn't
-mention — an account that never saved, or a built-in added by a later build —
-is inserted at its default place, so it appears rather than staying invisible.
+invalid, and a built-in the list doesn't mention — an account that never saved,
+or a built-in added by a later build — is inserted at its default place, so it
+appears rather than staying invisible.
+
+Because a write replaces the whole event, a build keeps what it can't read and
+writes it back unchanged: keys it doesn't know on a tab, entries whose `__…` ID
+it doesn't know (a later build's built-in; not shown, and written back after
+the tab they followed), and top-level keys besides `version` and `views`.
+Entries that aren't objects or have no view ID are dropped. New keys and
+entries therefore need no schema change. A change an older build would get
+wrong when writing the set back (a new value for an existing key, which it reads
+as the default and saves, or a key changing meaning) bumps `version`, and a
+build doesn't change a set stored with a higher `version` than it writes: it
+shows the tabs and refuses edits with a message to update.
 The backend stores the content opaquely (`get_room_views` / `set_room_views`,
 `matrix/room_views.rs`); the frontend owns the schema. A change shows at once
 and is then written, one write at a time (`src/app/view_store.ts`). Reads come

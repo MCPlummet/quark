@@ -15,6 +15,7 @@ import {
   newView,
   isShortcut,
   normalizeTag,
+  parseStoredViews,
   parseViews,
   serializeViews,
   sortRooms,
@@ -259,6 +260,59 @@ describe("parseViews / serializeViews", () => {
   it("only Home may use the canvas", () => {
     const views = parseViews({ views: [{ id: ALL_VIEW_ID, canvas: true }] });
     expect(views.find((v) => v.id === ALL_VIEW_ID)!.canvas).toBe(false);
+  });
+});
+
+// A set written by a newer build, as this one would see it: a key on a tab,
+// a built-in it doesn't have, and a top-level key.
+const fromNewerBuild = () => ({
+  version: 1,
+  layout: { compact: true },
+  views: [
+    { id: "__future__", label: "Later", icon: "L" },
+    { id: HOME_VIEW_ID, label: "Home", colour: "#ff0" },
+    { id: "__view_a", label: "Work", pinned_at: 3 },
+    { id: "__next__", label: "Next" },
+    { id: DMS_VIEW_ID },
+  ],
+});
+
+describe("what a newer build stored", () => {
+  it("is written back unchanged when this build edits the set", () => {
+    const { views, retained } = parseStoredViews(fromNewerBuild());
+    const edited = views.map((v) => (v.id === "__view_a" ? { ...v, label: "Job" } : v));
+    const out = serializeViews(edited, retained) as { layout: unknown; views: Record<string, unknown>[] };
+    expect(out.layout).toEqual({ compact: true });
+    expect(out.views.map((v) => v.id)).toEqual(["__future__", HOME_VIEW_ID, ALL_VIEW_ID, "__view_a", "__next__", DMS_VIEW_ID, GROUPS_VIEW_ID]);
+    expect(out.views.find((v) => v.id === HOME_VIEW_ID)).toMatchObject({ colour: "#ff0" });
+    expect(out.views.find((v) => v.id === "__view_a")).toMatchObject({ label: "Job", pinned_at: 3 });
+    expect(out.views.find((v) => v.id === "__next__")).toEqual({ id: "__next__", label: "Next" });
+  });
+
+  it("is still not shown, and can't override this build's own keys", () => {
+    const { views } = parseStoredViews({ views: [{ id: "__view_a", label: "Work", extra: "x", sort: "sideways", odd: 1 }] });
+    expect(views.some((v) => v.id === "__future__")).toBe(false);
+    const a = views.find((v) => v.id === "__view_a")!;
+    expect(a.extra).toEqual({ extra: "x", odd: 1 });
+    expect(serializeViews([a])).toMatchObject({ views: [{ id: "__view_a", sort: "recent", odd: 1 }] });
+  });
+
+  it("keeps an unknown entry at the end once the tab it followed is deleted", () => {
+    const { views, retained } = parseStoredViews(fromNewerBuild());
+    const out = serializeViews(views.filter((v) => v.id !== "__view_a"), retained) as { views: { id: string }[] };
+    expect(out.views[out.views.length - 1].id).toBe("__next__");
+  });
+
+  it("adds nothing for a set this build wrote itself", () => {
+    const content = serializeViews(parseViews(null));
+    const { views, retained } = parseStoredViews(content);
+    expect(views.every((v) => v.extra === undefined)).toBe(true);
+    expect(serializeViews(views, retained)).toEqual(content);
+  });
+
+  it("records the stored version", () => {
+    expect(parseStoredViews({ version: 7, views: [] }).retained.version).toBe(7);
+    expect(parseStoredViews(null).retained.version).toBe(1);
   });
 });
 
