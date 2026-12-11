@@ -11,10 +11,13 @@
 # in the sandboxed `nix build` too — and changes pnpmDeps.hash.
 
 # esbuild ships a platform binary via a postinstall script. pnpm 10 blocks
-# lifecycle scripts by default, so it has to be allowlisted or vite/vitest get
-# an unusable esbuild.
-onlyBuiltDependencies:
-  - esbuild
+# lifecycle scripts by default, so it has to be allowlisted.
+#
+# `allowBuilds`, not `onlyBuiltDependencies`: pnpm 10.26+ reads either, but
+# pnpm 11 removed `onlyBuiltDependencies` and fails the install on a blocked
+# build (`strictDepBuilds` is on by default there).
+allowBuilds:
+  esbuild: true
 
 # Minimum age, IN MINUTES, before a freshly published version is installable —
 # 10080 = 7 days. A supply-chain guard: it keeps a compromised release that gets

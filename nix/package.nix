@@ -123,8 +123,11 @@ rustPlatform.buildRustPackage (finalAttrs: {
     # src keeps unrelated source changes from re-running the (networked) fetch.
     # pnpm-workspace.yaml is listed so the fetch runs under the repo's pnpm
     # settings. Today it fetches the same store with or without the file. The
-    # copy the build depends on is the one in `src` above: the offline install
-    # reads onlyBuiltDependencies from it to run esbuild's postinstall.
+    # build needs its own copy (in `src` above) because the offline install
+    # runs with --frozen-lockfile, which checks the settings the lockfile
+    # records (overrides, patches, …) against the workspace file: fetch and
+    # build must see the same one. That install also passes --ignore-scripts,
+    # so esbuild's postinstall (`allowBuilds`) never runs in the Nix build.
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
