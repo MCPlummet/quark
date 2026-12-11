@@ -305,11 +305,14 @@
             export APPIMAGE_EXTRACT_AND_RUN=1
 
             # Faster linking for the incremental Rust build loop (devShell only —
-            # no effect on the sandboxed `nix build`). Prepend mold to any
-            # existing RUSTFLAGS rather than clobbering. Use the bare
+            # no effect on the sandboxed `nix build`). Set for the host triple
+            # only, not as RUSTFLAGS: direnv carries this shell's environment
+            # into `nix develop .#android`, and RUSTFLAGS would reach the NDK
+            # linker for the Android targets too. A RUSTFLAGS of your own takes
+            # precedence over this, so mold is off while it is set. Use the bare
             # `-fuse-ld=mold` name (mold is on PATH via nativeBuildInputs) — gcc
             # rejects an absolute store path passed to -fuse-ld=.
-            export RUSTFLAGS="-C link-arg=-fuse-ld=mold ''${RUSTFLAGS:-}"
+            export CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           '';
         };
 
