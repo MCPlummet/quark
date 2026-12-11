@@ -58,7 +58,7 @@ pub async fn set_room_views(client: &Client, content: &Value) -> Result<(), Stri
     }
     let raw: Raw<AnyGlobalAccountDataEventContent> = Raw::new(content)
         .map_err(|e| format!("Couldn't encode tabs: {e}"))?
-        .cast();
+        .cast_unchecked();
     client
         .account()
         .set_account_data_raw(GlobalAccountDataEventType::from(VIEWS_EVENT), raw)

@@ -162,9 +162,9 @@
         nativeBuildInputs = with pkgs; [
           rustToolchain
           nodejs_22
-          # nixpkgs 26.11 dropped nodePackages. pnpm_10 is the same 10.x; take
-          # pnpm_10_latest where it exists, as nix/package.nix does, since
-          # nixos-26.05 marks its pnpm_10 insecure.
+          # nixpkgs 26.11 dropped nodePackages, and its plain `pnpm` is pnpm 12;
+          # package.json pins 10.x. Take pnpm_10_latest where it exists, as
+          # nix/package.nix does, since nixos-26.05 marks its pnpm_10 insecure.
           (pkgs.pnpm_10_latest or pnpm_10)
           cargo-tauri
           pkg-config

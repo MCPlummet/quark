@@ -164,18 +164,18 @@ pub async fn reset_cross_signing(client: &Client, password: Option<String>) -> R
             };
             let user_id = client.user_id().ok_or("Not logged in")?;
             let mut pw = uiaa::Password::new(
-                uiaa::UserIdentifier::UserIdOrLocalpart(user_id.localpart().to_owned()),
+                uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user_id.localpart().to_owned())),
                 pwd,
             );
-            pw.session = uiaa_info.session.clone();
+            pw.session = Some(uiaa_info.session().to_owned());
             handle
-                .auth(Some(uiaa::AuthData::Password(pw)))
+                .auth(uiaa::AuthData::Password(pw))
                 .await
                 .map_err(|e| format!("Failed to reset cross-signing: {e}"))?;
         }
-        CrossSigningResetAuthType::Oidc(_) => {
+        CrossSigningResetAuthType::OAuth(_) => {
             return Err(
-                "Cross-signing reset via OIDC is not supported in this client".to_string(),
+                "Cross-signing reset via OAuth is not supported in this client".to_string(),
             );
         }
     }
@@ -214,7 +214,7 @@ pub async fn bootstrap_cross_signing(
 
             let user_id = client.user_id().ok_or("Not logged in")?;
             let mut pw = uiaa::Password::new(
-                uiaa::UserIdentifier::UserIdOrLocalpart(user_id.localpart().to_owned()),
+                uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user_id.localpart().to_owned())),
                 pwd,
             );
             pw.session = uiaa_info.session.clone();

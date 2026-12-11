@@ -238,9 +238,10 @@ pub async fn login(
 /// Outcome of a session-restore attempt. The discriminant tells the frontend
 /// whether it is safe to wipe local state: only `Invalid` means "the stored
 /// session is genuinely unusable, throw it away." `Unavailable` (a locked or
-/// unreachable keyring) must **not** trigger a wipe, or a transient lock at
-/// startup would destroy the encrypted SQLite crypto store on disk.
-#[derive(Serialize)]
+/// unreachable keyring) and `StoreUnavailable` (a store that won't open) must
+/// **not** trigger a wipe, or a transient failure at startup would destroy the
+/// encrypted SQLite crypto store on disk.
+#[derive(Debug, PartialEq, Serialize)]
 pub enum RestoreOutcome {
     /// A session was found and the client is now syncing.
     Restored,
@@ -249,9 +250,14 @@ pub enum RestoreOutcome {
     /// Secure storage is locked/unreachable — show login with the unlock
     /// guidance, but leave all local state untouched so a retry can recover.
     Unavailable,
+    /// The session and its key were read, but the local store they describe
+    /// could not be opened or restored from (a failed schema migration,
+    /// SQLCipher, lock or I/O error; see `open_stored_session`). Show login with
+    /// a "nothing was deleted" note and leave all local state untouched.
+    StoreUnavailable,
     /// A stored session existed but can't be used (missing key, corrupt stored
-    /// value, bad token, undecryptable store) — the frontend should
-    /// `clear_session` and show login.
+    /// value, a crypto store that belongs to another account) — the frontend
+    /// should `clear_session` and show login.
     Invalid,
 }
 
@@ -355,22 +361,10 @@ pub async fn restore_session(
         return Ok(RestoreOutcome::Invalid);
     }
 
-    let client = match crate::matrix::client::build_client(
-        &session.homeserver_url,
-        data_path.clone(),
-        &store_key,
-    )
-    .await
-    {
+    let client = match open_stored_session(&session, data_path.clone(), &store_key).await {
         Ok(c) => c,
-        Err(_) => return Ok(RestoreOutcome::Invalid),
+        Err(outcome) => return Ok(outcome),
     };
-    if crate::matrix::client::restore_session_from_info(&client, &session)
-        .await
-        .is_err()
-    {
-        return Ok(RestoreOutcome::Invalid);
-    }
 
     // Refresh the extension's copy on every restore, not just at login: nothing
     // else rewrites it, so a device that logged in once and has been restoring
@@ -397,6 +391,53 @@ pub async fn restore_session(
     settle_pending_pushers(client.clone(), paths.config_dir.clone(), app_handle.clone());
     crate::matrix::client::start_sync(client, Some(app_handle), &sync_state).await;
     Ok(RestoreOutcome::Restored)
+}
+
+/// Build a client over the stored data and restore the stored session onto it.
+/// The `Err` is the outcome to report, and it is `Invalid`, the one that has
+/// the frontend wipe everything, only when no retry could ever succeed.
+///
+/// A client that fails to *build* is never that. Since matrix-sdk 0.20,
+/// `ClientBuilder::build` opens the SQLite stores and runs their schema
+/// migrations, the 0.9 → 0.20 ones included on the first launch after the
+/// upgrade. SQLCipher, cross-process-lock and I/O errors surface there too, and
+/// so does a store key that doesn't decrypt the store. None of them means the
+/// data on disk is bad, and wiping it would cost this device's Megolm and
+/// cross-signing keys for good. So they report `StoreUnavailable` and leave
+/// everything in place; a fresh login is the user's call, and it wipes then.
+async fn open_stored_session(
+    session: &crate::matrix::client::SessionInfo,
+    data_path: std::path::PathBuf,
+    store_key: &str,
+) -> Result<Client, RestoreOutcome> {
+    use crate::matrix::client::RestoreError;
+
+    // Checked here, not left to `build_client`, so that only a stored value
+    // that can't be read is `Invalid` — matching a session whose JSON won't
+    // parse — and a build failure never is.
+    if let Err(e) = session.homeserver_url.parse::<url::Url>() {
+        tracing::warn!("Discarding the stored session: homeserver URL {e}");
+        return Err(RestoreOutcome::Invalid);
+    }
+
+    let client = crate::matrix::client::build_client(&session.homeserver_url, data_path, store_key)
+        .await
+        .map_err(|e| {
+            tracing::error!("Could not open the local store; leaving it in place: {e}");
+            RestoreOutcome::StoreUnavailable
+        })?;
+
+    match crate::matrix::client::restore_session_from_info(&client, session).await {
+        Ok(()) => Ok(client),
+        Err(RestoreError::Unusable(e)) => {
+            tracing::warn!("Discarding the stored session: {e}");
+            Err(RestoreOutcome::Invalid)
+        }
+        Err(RestoreError::Failed(e)) => {
+            tracing::error!("Could not restore the stored session; leaving it in place: {e}");
+            Err(RestoreOutcome::StoreUnavailable)
+        }
+    }
 }
 
 /// Start the background sync loop and register push-event handlers.
@@ -1569,8 +1610,9 @@ pub fn get_platform() -> String {
 }
 
 /// Download a video/audio file to a temp path and open it in the system's
-/// default media player. Uses xdg-open (Linux), open (macOS), or start
-/// (Windows) directly, bypassing the shell-plugin URL scope restrictions.
+/// default media player. Uses `desktop_open` (Linux), open (macOS), or
+/// explorer (Windows) directly, bypassing the shell-plugin URL scope
+/// restrictions.
 #[tauri::command]
 pub async fn open_media_externally(
     state: State<'_, MatrixState>,
@@ -1600,10 +1642,7 @@ pub async fn open_media_externally(
 
     // Open with the platform default handler.
     #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("xdg-open failed: {e}"))?;
+    crate::desktop_open::open_detached(&path)?;
 
     #[cfg(target_os = "macos")]
     std::process::Command::new("open")
@@ -1902,7 +1941,38 @@ pub struct UrlPreview {
     pub site_name: Option<String>,
 }
 
-/// Fetch URL preview metadata from the homeserver (MSC or /_matrix/media/v3/preview_url).
+/// The homeserver's preview of `url`, if it gives one with a title,
+/// description or image.
+///
+/// Asked at the authenticated `/_matrix/client/v1/media/preview_url` (Matrix
+/// 1.11, MSC3916) on a server that advertises it: that's the only path a server
+/// on authenticated media need answer, and Synapse doesn't route the legacy one
+/// there at all. Any other server gets the legacy `/_matrix/media/v3/preview_url`.
+///
+/// Decided here, not left to ruma: on a server advertising neither, ruma sends
+/// the authenticated request to MSC3916's unstable path regardless.
+async fn homeserver_url_preview(client: &matrix_sdk::Client, url: &str) -> Option<UrlPreview> {
+    use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1;
+    use matrix_sdk::ruma::api::Metadata;
+
+    let supported = client.supported_versions().await.ok()?;
+    let data = if <v1::Request as Metadata>::PATH_BUILDER.is_supported(&supported) {
+        client.send(v1::Request::new(url.to_owned())).await.ok()?.data?
+    } else {
+        #[allow(deprecated)]
+        let request =
+            matrix_sdk::ruma::api::client::media::get_media_preview::v3::Request::new(url.to_owned());
+        client.send(request).await.ok()?.data?
+    };
+    let value = serde_json::from_str::<serde_json::Value>(data.get()).ok()?;
+    let field = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let (title, description, image_url, site_name) =
+        (field("og:title"), field("og:description"), field("og:image"), field("og:site_name"));
+    (title.is_some() || description.is_some() || image_url.is_some())
+        .then_some(UrlPreview { title, description, image_url, site_name })
+}
+
+/// Fetch URL preview metadata from the homeserver (`homeserver_url_preview`).
 /// Falls back to a direct HTTP GET + OG-tag extraction if the homeserver API fails.
 /// Returns None if neither source yields usable metadata.
 #[tauri::command]
@@ -1921,28 +1991,8 @@ pub async fn get_url_preview(
     }
 
     // ── 1. Try the Matrix homeserver URL-preview API ──────────────────────
-    #[allow(deprecated)]
-    let hs_result = {
-        use matrix_sdk::ruma::api::client::media::get_media_preview::v3::Request as PreviewRequest;
-        #[allow(deprecated)]
-        let request = PreviewRequest::new(url.clone());
-        #[allow(deprecated)]
-        client.send(request, None).await
-    };
-
-    if let Ok(response) = hs_result {
-        if let Some(data) = response.data {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.get()) {
-                let title = value.get("og:title").and_then(|v| v.as_str()).map(str::to_string);
-                let description = value.get("og:description").and_then(|v| v.as_str()).map(str::to_string);
-                let image_url = value.get("og:image").and_then(|v| v.as_str()).map(str::to_string);
-                let site_name = value.get("og:site_name").and_then(|v| v.as_str()).map(str::to_string);
-
-                if title.is_some() || description.is_some() || image_url.is_some() {
-                    return Ok(Some(UrlPreview { title, description, image_url, site_name }));
-                }
-            }
-        }
+    if let Some(preview) = homeserver_url_preview(&client, &url).await {
+        return Ok(Some(preview));
     }
 
     // ── 2. Direct HTTP fallback: fetch the page and extract OG tags ───────
@@ -2554,7 +2604,7 @@ pub async fn set_presence_status(
     let mut req = SetPresenceRequest::new(user_id, PresenceState::Online);
     req.status_msg = if status_msg.is_empty() { None } else { Some(status_msg) };
     client
-        .send(req, None)
+        .send(req)
         .await
         .map_err(|e| format!("Failed to set presence: {e}"))?;
     Ok(())
@@ -2583,7 +2633,7 @@ pub async fn get_presence_status(
         .map_err(|e| format!("Invalid user ID: {e}"))?;
     let req = GetPresenceRequest::new(uid);
     let resp = client
-        .send(req, None)
+        .send(req)
         .await
         .map_err(|e| format!("Failed to fetch presence: {e}"))?;
     Ok(PresenceInfo {
@@ -2866,6 +2916,203 @@ mod tests {
             assert!(!store_exists(dir.path()));
             // and it left everything else alone
             assert!(dir.path().join("config.toml").exists());
+        }
+    }
+
+    /// `open_stored_session` decides between `Invalid`, which has the frontend
+    /// wipe the store and with it this device's keys, and `StoreUnavailable`,
+    /// which leaves it. These run the real SDK over a real SQLite store.
+    mod stored_session {
+        use super::super::{open_stored_session, store_exists, RestoreOutcome};
+        use crate::matrix::client::{build_client, restore_session_from_info, SessionInfo};
+
+        const KEY: &str = "the-store-key";
+
+        fn session(homeserver: &str, device_id: &str) -> SessionInfo {
+            SessionInfo {
+                user_id: "@me:example.org".into(),
+                device_id: device_id.into(),
+                access_token: "token".into(),
+                homeserver_url: homeserver.into(),
+            }
+        }
+
+        /// A store on disk holding `device_id`'s Olm account, as a login leaves it.
+        async fn make_store(dir: &std::path::Path, homeserver: &str, device_id: &str) {
+            let client = build_client(homeserver, dir.to_path_buf(), KEY).await.expect("build");
+            restore_session_from_info(&client, &session(homeserver, device_id))
+                .await
+                .expect("first restore creates the account");
+        }
+
+        #[tokio::test]
+        async fn the_session_restores_over_its_own_store() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn a_store_key_that_doesnt_decrypt_the_store_leaves_it_in_place() {
+            // What used to be `Invalid` and wiped. A build failure says nothing
+            // about the data, so it is never grounds to throw the keys away.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), "not-the-key")
+                    .await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::StoreUnavailable));
+            assert!(store_exists(dir.path()));
+        }
+
+        #[tokio::test]
+        async fn a_store_that_cant_be_opened_at_all_is_left_alone() {
+            // An I/O failure: the data directory is a file.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let not_a_dir = dir.path().join("data");
+            std::fs::write(&not_a_dir, b"x").unwrap();
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), not_a_dir.clone(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::StoreUnavailable));
+            assert!(not_a_dir.is_file());
+        }
+
+        #[tokio::test]
+        async fn a_crypto_store_of_another_device_is_invalid() {
+            // The SDK refuses it (`CryptoStoreError::MismatchedAccount`) and
+            // this session has no other store, so nothing can ever restore it.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEB"), dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
+        }
+
+        #[tokio::test]
+        async fn a_stored_homeserver_url_that_doesnt_parse_is_invalid() {
+            let dir = tempfile::tempdir().unwrap();
+            let opened =
+                open_stored_session(&session("not a url", "DEVICEA"), dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
+        }
+
+        #[tokio::test]
+        async fn a_stored_user_id_that_doesnt_parse_is_invalid() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut bad = session(&server.uri(), "DEVICEA");
+            bad.user_id = "me".into();
+            let opened = open_stored_session(&bad, dir.path().into(), KEY).await;
+            assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
+        }
+
+        #[tokio::test]
+        async fn a_0_9_event_cache_upgrades() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            crate::matrix::client::test_fixtures::write_0_9_event_cache(dir.path(), false);
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn a_0_9_event_cache_holding_an_event_twice_doesnt_block_the_restore() {
+            // 0.9's event cache let an event be stored twice in a room, and
+            // 0.20's migration to version 5 puts a unique index over exactly
+            // that, so the store failed to open on every launch after the
+            // upgrade and took the session with it.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            crate::matrix::client::test_fixtures::write_0_9_event_cache(dir.path(), true);
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn the_event_cache_a_current_client_left_is_kept() {
+            // Only 0.9's caches are discarded; a cache 0.20 wrote survives the
+            // next launch.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            let db = dir.path().join("matrix-sdk-event-cache.sqlite3");
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("INSERT INTO kv VALUES ('quark-test-marker', x'01')", [])
+                .unwrap();
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+            let markers: i64 = rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row("SELECT count(*) FROM kv WHERE key = 'quark-test-marker'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(markers, 1);
+        }
+    }
+
+    /// Where `homeserver_url_preview` asks for a preview. Matrix 1.11 moved
+    /// it to the authenticated `/_matrix/client/v1/media/preview_url`, and a
+    /// server on authenticated media need not answer the legacy path at all.
+    mod url_preview {
+        use super::super::homeserver_url_preview;
+        use crate::matrix::test_support::TestHomeserver;
+        use matrix_sdk::ruma::api::MatrixVersion;
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        const V1: &str = "/_matrix/client/v1/media/preview_url";
+        const LEGACY: &str = "/_matrix/media/v3/preview_url";
+
+        async fn mount_preview(hs: &TestHomeserver, at: &str) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(query_param("url", "https://example.org/"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "og:title": "Example" })),
+                )
+                .mount(&hs.server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_server_on_authenticated_media_previews_through_it() {
+            let hs = TestHomeserver::with_versions([MatrixVersion::V1_11]).await;
+            mount_preview(&hs, V1).await;
+
+            let preview = homeserver_url_preview(&hs.client, "https://example.org/").await;
+
+            assert_eq!(preview.and_then(|p| p.title).as_deref(), Some("Example"));
+            assert_eq!(hs.requests_to(LEGACY).await, 0);
+        }
+
+        #[tokio::test]
+        async fn an_older_server_previews_through_the_legacy_endpoint() {
+            let hs = TestHomeserver::with_versions([MatrixVersion::V1_1]).await;
+            mount_preview(&hs, LEGACY).await;
+
+            let preview = homeserver_url_preview(&hs.client, "https://example.org/").await;
+
+            assert_eq!(preview.and_then(|p| p.title).as_deref(), Some("Example"));
+            assert_eq!(hs.requests_to(V1).await, 0);
         }
     }
 
@@ -3225,7 +3472,7 @@ pub struct EventCacheDiagnostics {
 }
 
 /// Build an [`EventCacheDiagnostics`] snapshot. Iterates joined rooms and reads
-/// each room's cached event count via the same `event_cache().subscribe()`
+/// each room's cached event count via the same `room_event_cache` + `subscribe()`
 /// pattern message search uses; per-room errors are skipped (best-effort) so one
 /// bad room can't fail the whole snapshot. Note this subscribes each room's
 /// cache into memory, which is acceptable for an on-demand debug command.
@@ -3243,7 +3490,7 @@ pub async fn get_event_cache_diagnostics(
     let mut total_cached_events = 0usize;
 
     for room in rooms {
-        let Ok((room_cache, _drop_handles)) = room.event_cache().await else {
+        let Ok((room_cache, _drop_handles)) = crate::matrix::timeline::room_event_cache(&room).await else {
             continue;
         };
         let Ok((events, _updates)) = room_cache.subscribe().await else {
@@ -3293,13 +3540,12 @@ pub async fn clear_event_cache(
     index_state: State<'_, crate::search_index::SearchIndexState>,
 ) -> Result<(), String> {
     let client = get_client(&state)?;
-    let store = client.event_cache_store();
-    let locked = store
-        .lock()
-        .await
-        .map_err(|e| format!("Event cache store lock failed: {e}"))?;
-    locked
-        .clear_all_rooms_chunks()
+    // Through the event cache rather than its store, so live room views are
+    // told they were cleared instead of holding events the store no longer has.
+    client
+        .event_cache()
+        .ok_or("Event cache is disabled")?
+        .clear_all_rooms()
         .await
         .map_err(|e| format!("Failed to clear event cache: {e}"))?;
     // Also wipe the search index — it's the other half of the "search cache" and
@@ -3431,7 +3677,7 @@ async fn set_room_mute(
             .await
     } else if let Some(room) = client.get_room(&parsed) {
         // Unmuting needs the room's shape to know which default to restore.
-        let is_encrypted: IsEncrypted = room.is_encrypted().await.unwrap_or(false).into();
+        let is_encrypted: IsEncrypted = room.latest_encryption_state().await.map(|s| s.is_encrypted()).unwrap_or(false).into();
         // The SDK defines one-to-one as exactly two members, not as "is a DM" —
         // it selects between the `.m.rule.room_one_to_one` and `.m.rule.message`
         // defaults, so a DM that grew a third member is no longer one-to-one.
@@ -3754,8 +4000,6 @@ pub async fn test_notification(app_handle: AppHandle) -> Result<(), String> {
 /// serializes the URL as a raw string, which the mobile plugins accept.
 #[tauri::command]
 pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(), String> {
-    use tauri_plugin_shell::ShellExt;
-
     // Only hand safe, web-style schemes to the OS opener. This is reachable from
     // message links, so the gate must live here, not only in the (bypassable)
     // frontend: `file:`, `javascript:`, `data:`, and OS-specific custom-protocol
@@ -3770,6 +4014,17 @@ pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(),
         return Err(format!("refusing to open URL with scheme '{scheme}'"));
     }
 
-    #[allow(deprecated)]
-    app_handle.shell().open(url, None).map_err(|e| e.to_string())
+    // The plugin's handler would inherit Quark's LD_LIBRARY_PATH; see
+    // `desktop_open`.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        crate::desktop_open::open_detached(&url)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use tauri_plugin_shell::ShellExt;
+        #[allow(deprecated)]
+        app_handle.shell().open(url, None).map_err(|e| e.to_string())
+    }
 }

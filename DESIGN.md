@@ -56,6 +56,7 @@ The backend handles all Matrix protocol interaction and exposes commands to the 
 - Custom emoji/sticker pack resolution (MSC2545)
 - Theme file loading and validation
 - Local encrypted database — matrix-sdk SQLite store opened with a keyring-held passphrase; store key + session in the OS keyring (`secrets.rs`)
+- HTTPS to the homeserver — matrix-sdk's HTTP client (reqwest 0.13 on rustls) verifies certificates against the OS trust store through rustls-platform-verifier on desktop and iOS. **Android is the exception:** there it trusts Mozilla's root store bundled into the binary (`webpki-root-certs`, `matrix::client::with_bundled_roots`) and nothing else, as matrix-sdk 0.9 did, so a homeserver whose chain ends at a user- or MDM-installed CA is unreachable from Android. The platform verifier works over JNI on Android and panics on its first handshake unless `rustls_platform_verifier::android::init_*` has run with the app's context and the `rustls-platform-verifier-android` AAR's classes are in the APK; Quark has neither, so moving Android onto it means adding both. Every `Client` starts from `matrix::client::client_builder` (the app's, the push wake's, the tests'), so none can miss a setting
 
 ### Frontend (TypeScript)
 
@@ -618,6 +619,25 @@ their phone to a login screen only a relaunch would clear. Two layers fix it:
 - Only a storage failure is `Unavailable`. A value that was read but is
   unusable — not UTF-8, or not a session's JSON (`secrets::ReadError::Corrupt`)
   — is `Invalid`: no retry would read it differently.
+- A session and key that read fine but whose SQLite store won't open are
+  `StoreUnavailable`, which wipes nothing either (`open_stored_session`). Since
+  matrix-sdk 0.20, `ClientBuilder::build` opens the stores and runs their
+  schema migrations (0.9 → 0.20 on the first launch after the upgrade), so a
+  failed migration, a SQLCipher, lock or I/O error, or a store key that doesn't
+  decrypt the store all fail there, and none of them says the data is bad.
+  Restoring the session onto the built client is sorted the same way, except
+  that a crypto store holding a different user's or device's Olm account
+  (`CryptoStoreError::MismatchedAccount`) is `Invalid`: the SDK will never open
+  it for this session. The login screen says nothing was deleted and that
+  signing in replaces the data; there is no automatic retry, on iOS included.
+- The SDK opens its four stores together, so one store failing stops all of
+  them. One 0.9 store fails every time: an event cache below version 6 that
+  holds an event twice in a room, which 0.9 allowed and 0.20's migration to
+  version 5 (a unique index on `events (event_id, room_id)`) rejects.
+  `build_client` deletes any event cache below version 6 before the SDK opens
+  it (`discard_event_cache_the_upgrade_empties`). That loses nothing the
+  upgrade keeps: migrations 6, 10 and 11 drop or empty every table such a
+  cache holds, including the media cache 0.9 kept there.
 
 What the extension cannot do is decline to show a notification. The only
 mechanism that can suppress a pushed notification is a server-side push rule
@@ -1006,13 +1026,16 @@ account *did* join inside it are listed. (For a while the store alone answered,
 calling every unknown child a room, and those rooms vanished from the parent.)
 If the server won't answer, unknown children are listed by ID only.
 
-Removed children need help from us. The spec removes a child by replacing its
-event with one that has no `via`, and matrix-sdk 0.9 drops any state event it
-cannot deserialize — ruma requires `via` — so the SDK never stores a removal
-and the old child would stay listed forever. Every sync therefore writes those
-raw removal events into the store itself, before signalling the refresh
-(`room_list_watch::apply_sync_response` → `removed_space_children` →
-`spaces::persist_child_removals`). "Every sync" includes a push wake's: it
+Removed children used to need help from us. The spec removes a child by
+replacing its event with one that has no `via`, and matrix-sdk 0.9 dropped any
+state event it could not deserialize — ruma requires `via` — so the SDK never
+stored a removal and the old child would have stayed listed forever. Every sync
+therefore writes those raw removal events into the store itself, before
+signalling the refresh (`room_list_watch::apply_sync_response` →
+`removed_space_children` → `spaces::persist_child_removals`). matrix-sdk 0.20
+no longer needs this: it stores state events by type and state key whatever
+their content, via-less removals included, so the write now repeats what the
+SDK saved. It stays until its removal, tracked in #190. "Every sync" includes a push wake's: it
 advances the stored token like the warm loop does, so a response it skipped
 would never be seen again — the warm loop resumes after it. And because every store written before this
 build already holds children removed while it ran (`/hierarchy` used to hide
@@ -1683,7 +1706,7 @@ The tab strip never scrolls horizontally; long option text is constrained within
 - **Remove session** — delete another device; requires password re-authentication (UIAA).
 - **Verify another user** — enter a `@user:server` Matrix ID to initiate SAS emoji verification with that user's device.
 - **Reset cross-signing** — regenerates cross-signing keys; requires password re-authentication (UIAA).
-- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported.
+- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported, and neither is entering a recovery key. A device gets the backup key only from another of the user's sessions, which sends it after a successful self-verification. From then on, a message that arrives through `/sync` and won't decrypt has its room key fetched from the backup (`BackupDownloadStrategy::AfterDecryptionFailure` in `matrix::client::client_builder`). History loaded through `room.messages()` doesn't: that needs Quark to call `Backups::download_room_key` itself.
 - **Prompt to verify on startup** — toggle (moved here from General).
 - **Log out** — ends the current session and returns to the login screen.
 
@@ -1698,12 +1721,10 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 ### Core Protocol
 - [x] Login: OIDC (MAS) + legacy password + SSO
 - [x] Sync: classic v3 `/sync` — long-poll against a server-side filter, resumed from a persisted `since` cursor
-- [ ] Sliding Sync (MSC4186) — **not implemented.** matrix-sdk 0.9 does not compile in its sliding-sync support
-      (`experimental-sliding-sync` is not in its default features) and nothing in the backend uses it. Adopting it
-      needs the matrix-sdk 0.9 → 0.18 upgrade first, where sliding sync is no longer feature-gated at all. No issue
-      tracks that upgrade yet; #57 (iOS push Phase 4) only records that it should be *decided* before the NSE work
-      builds on the current API. The upgrade does not itself require sliding sync — 0.18 still exposes `sync`,
-      `sync_once` and `sync_with_callback`, so the v3 loop survives it and the two are separable pieces of work.
+- [ ] Sliding Sync (MSC4186) — **not implemented.** The backend is on matrix-sdk 0.20 (upgraded from 0.9 as the
+      first step of #57), where sliding sync is no longer feature-gated, but nothing uses it yet. The upgrade kept the
+      classic v3 loop (`sync`, `sync_once` and `sync_with_callback` are all still there), so adopting sliding sync is
+      separate work: it reshapes the sync loop, the persisted sync token, the push wake path and the room list.
 - [x] E2EE: Megolm via Vodozemac, cross-signing, key backup (SSSS)
 - [x] Device verification: SAS emoji (to-device; QR is not built — matrix-sdk's `qrcode` feature is off,
       so requests are accepted advertising `m.sas.v1` only)
@@ -1731,11 +1752,16 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
   - An incoming request dismisses the startup "verify this session" prompt and the device picker; the
     prompt is not shown while a flow is live.
 - [x] Room and space creation (in a space, with access/encryption), join, leave, invite, kick, ban
+  - An invite sends the invite and nothing else. matrix-sdk 0.20 turns room-history sharing on invite
+    (MSC4268) on by default; `matrix::client::client_builder` deliberately turns it off, as 0.9 had it.
+    With it on, every invite would first download the room's keys from backup, upload them as an encrypted
+    bundle and send that to each of the invitee's devices, and any failure along the way cancels the
+    invite; joining after an invite would accept such a bundle too.
 - [x] Pending invites: list, accept, decline, live count and new-invite toast
 - [x] Per-room display name (`:myroomnick`)
 - [x] Reordering rooms within a space (`m.space.child` `order`, minimal writes)
 - [x] Room directory & federated room search
-- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (matrix-sdk event cache, offline) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
+- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else the matrix-sdk event cache, offline — since 0.20 only the cache's in-memory chunk, i.e. the room's most recent events, #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
 - [x] Spaces: hierarchy display, space-scoped room lists, restricted joins
 - [x] Room-list tabs: built-in and custom, filtered, grouped and sorted; synced as account data
 - [x] Room tags (`m.tag`): favourite, low priority, user tags
@@ -2316,7 +2342,7 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
 - **Encrypted attachments.** In an encrypted room the bytes are encrypted
   before upload and the event references them as an `m.file` source carrying the
   key, never a plaintext `mxc://`. The room decides this, not the call site:
-  the upload takes the `Room` and asks `is_encrypted()` itself, so no send path
+  the upload takes the `Room` and asks `latest_encryption_state()` itself, so no send path
   can skip the question, and a room whose state cannot be read is treated as
   encrypted. Applies to images (pasted and picked), files, videos and GIFs.
   Stickers are exempt — they reference media from an existing MSC2545 pack
@@ -2327,9 +2353,13 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
   GIFs, `upload_media`, avatars) maps that to "File (56.3 MB) is too large for
   your homeserver's upload limit. Try a smaller file, or ask your server admin
   to raise the limit." instead of the SDK's `[413] <non-json-bytes>`
-  (`upload_error_message` in `matrix/media.rs`). There is no pre-check against
-  `m.upload.size`: matrix-sdk 0.9 has no cached accessor for it, and an extra
-  config request per send is not worth it for an error the server reports anyway.
+  (`upload_error_message` in `matrix/media.rs`). Quark adds no pre-check of its
+  own against `m.upload.size`, but since matrix-sdk 0.20 the SDK makes one before
+  every upload (`Client::load_or_fetch_max_upload_size`: one `/media/config`
+  request, then cached): a file over the advertised limit fails locally with the
+  SDK's `MediaTooLargeToUpload` before any bytes are sent, and so does every
+  upload to a server whose media config omits `m.upload.size`
+  (`FetchMaxUploadSizeFailed`).
 - **Attachment progress.** Attaching is several phases the user cannot see —
   reading the picked file's bytes, handing them across IPC, then the upload
   itself — and on Android a multi-megabyte pick spends long enough in the first

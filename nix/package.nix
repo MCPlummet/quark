@@ -76,12 +76,12 @@ let
   # nixpkgs' SQLite and SQLCipher security fixes.
   #
   # The bundled build compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1 and nixpkgs'
-  # does not. matrix-sdk-sqlite 0.9 depends on that default: it runs
-  # `PRAGMA foreign_keys = ON` only on the connection that applies its v3
-  # event-cache migration, and every other pooled connection relies on the
-  # default for the ON DELETE CASCADE from `linked_chunks` to `events` and
-  # `gaps`. Without it, clearing a room's event cache leaves its events behind,
-  # and a reload can pick them up again under a reused chunk id.
+  # does not; this keeps the two alike. matrix-sdk-sqlite 0.9 depended on that
+  # default (it turned foreign keys on only for its v3 event-cache migration).
+  # 0.20 runs `PRAGMA foreign_keys = ON` on every connection it hands out, so
+  # the SDK no longer needs it; it stays so that nothing else Quark opens
+  # behaves differently under Nix than in the release builds. The cost is a
+  # local SQLCipher build instead of a binary-cache hit.
   sqlcipherWithForeignKeys = sqlcipher.overrideAttrs (old: {
     env = old.env // {
       NIX_CFLAGS_COMPILE = toString [
@@ -196,6 +196,17 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # `bundled-sqlcipher` compiles. nixpkgs 26.11's cargo setup hook exports it
   # too; setting it here makes older nixpkgs link the same way.
   env.LIBSQLITE3_SYS_USE_PKG_CONFIG = 1;
+
+  # matrix-sdk 0.20 brings in aws-lc-sys 0.47 (rustls' crypto provider), and
+  # nixpkgs 26.11's cargo setup hook exports AWS_LC_SYS_USE_SYSTEM=1. With that
+  # set, aws-lc-sys stops the build unless it finds a system AWS-LC, and the
+  # only libcrypto here is OpenSSL's. Build it from source instead, as every
+  # other Quark build does: its cc build covers x86_64 and aarch64 Linux with
+  # pre-generated bindings, so it needs no cmake or bindgen. The hook exports
+  # its variable in preConfigure, after `env`, so this has to come later.
+  preBuild = ''
+    export AWS_LC_SYS_USE_SYSTEM=0
+  '';
 
   # CI gates `pnpm test` + `cargo test` already; the sandbox lacks the D-Bus
   # session some backend tests expect.
