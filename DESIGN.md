@@ -630,6 +630,14 @@ their phone to a login screen only a relaunch would clear. Two layers fix it:
   (`CryptoStoreError::MismatchedAccount`) is `Invalid`: the SDK will never open
   it for this session. The login screen says nothing was deleted and that
   signing in replaces the data; there is no automatic retry, on iOS included.
+- The SDK opens its four stores together, so one store failing stops all of
+  them. One 0.9 store fails every time: an event cache below version 6 that
+  holds an event twice in a room, which 0.9 allowed and 0.20's migration to
+  version 5 (a unique index on `events (event_id, room_id)`) rejects.
+  `build_client` deletes any event cache below version 6 before the SDK opens
+  it (`discard_event_cache_the_upgrade_empties`). That loses nothing the
+  upgrade keeps: migrations 6, 10 and 11 drop or empty every table such a
+  cache holds, including the media cache 0.9 kept there.
 
 What the extension cannot do is decline to show a notification. The only
 mechanism that can suppress a pushed notification is a server-side push rule

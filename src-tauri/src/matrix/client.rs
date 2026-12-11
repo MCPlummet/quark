@@ -73,6 +73,15 @@ pub async fn build_client(
         .parse::<url::Url>()
         .map_err(|e| format!("Invalid homeserver URL: {e}"))?;
 
+    {
+        let dir = data_dir.clone();
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || discard_event_cache_the_upgrade_empties(&dir)).await
+        {
+            warn!("Could not check the event cache's version: {e}");
+        }
+    }
+
     let client = client_builder()
         .homeserver_url(homeserver)
         .sqlite_store(&data_dir, Some(store_key))
@@ -81,6 +90,65 @@ pub async fn build_client(
         .map_err(|e| format!("Failed to build Matrix client: {e}"))?;
 
     Ok(client)
+}
+
+/// The file matrix-sdk-sqlite keeps the event cache in, inside the data directory.
+const EVENT_CACHE_DB: &str = "matrix-sdk-event-cache.sqlite3";
+
+/// The first event cache version matrix-sdk 0.20 opens without passing through
+/// matrix-sdk 0.9's `events` table, which its migration to version 6 drops.
+const FIRST_EVENT_CACHE_VERSION_KEPT: u8 = 6;
+
+/// Delete an event cache that still has matrix-sdk 0.9's `events` table, before
+/// matrix-sdk opens it.
+///
+/// 0.9 could store an event twice in a room, and 0.20's migration to version 5
+/// puts a unique index over `(event_id, room_id)`. On a store holding such a
+/// pair that migration fails on every launch. The SDK opens all four stores
+/// together, so the failure also stops the state and crypto stores and the
+/// session can't be restored. Deleting the file loses nothing the upgrade keeps:
+/// migration 6 drops the events, gaps and chunks, 10 drops the media table
+/// (most of a 0.9 cache's size), and 11 empties whatever is left. The cache's
+/// own cipher goes with it, and the SDK makes a new one.
+///
+/// Anything that can't be read as an event cache older than version 6 is left
+/// for the SDK to open or report.
+fn discard_event_cache_the_upgrade_empties(data_dir: &std::path::Path) {
+    let db = data_dir.join(EVENT_CACHE_DB);
+    if !db.is_file() {
+        return;
+    }
+    let version = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.query_row("SELECT value FROM kv WHERE key = 'version'", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+    });
+    let version = match version.as_deref() {
+        Ok([v]) => *v,
+        _ => return,
+    };
+    if version == 0 || version >= FIRST_EVENT_CACHE_VERSION_KEPT {
+        return;
+    }
+
+    info!("Discarding the event cache at version {version}: the matrix-sdk 0.20 upgrade empties it");
+    // The database last: a WAL left behind by a deleted database could be
+    // replayed into the new one the SDK creates in its place.
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let path = data_dir.join(format!("{EVENT_CACHE_DB}{suffix}"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!("Could not delete {}: {e}", path.display());
+                return;
+            }
+        }
+    }
 }
 
 /// `Client::builder()` with the settings every Quark client shares, whatever
@@ -712,6 +780,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_0_9_event_cache_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        test_fixtures::write_0_9_event_cache(dir.path(), false);
+
+        discard_event_cache_the_upgrade_empties(dir.path());
+
+        assert!(!dir.path().join(EVENT_CACHE_DB).exists());
+    }
+
+    #[test]
+    fn an_event_cache_that_cant_be_read_is_left_for_the_sdk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(EVENT_CACHE_DB);
+        std::fs::write(&db, b"not a database").unwrap();
+
+        discard_event_cache_the_upgrade_empties(dir.path());
+
+        assert!(db.exists());
+    }
+
+    #[test]
     fn the_bundled_roots_are_the_whole_mozilla_store() {
         let roots = bundled_root_certificates();
         assert!(!roots.is_empty(), "Android would trust no server at all");
@@ -799,5 +888,57 @@ mod tests {
         cursor.observe(Some("s_2".to_owned()));
         cursor.observe(None);
         assert_eq!(cursor.token(), Some("s_2"));
+    }
+}
+
+/// Stores as older SDK versions left them on disk, for tests of the upgrade.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use std::path::Path;
+
+    /// matrix-sdk-sqlite 0.9's event cache schema, version 3: its migrations
+    /// 001–003, unchanged.
+    const EVENT_CACHE_0_9: &str = r#"
+        CREATE TABLE "kv" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL);
+        CREATE TABLE "media" (
+            "uri" BLOB NOT NULL, "format" BLOB NOT NULL, "data" BLOB NOT NULL,
+            "last_access" INTEGER NOT NULL, PRIMARY KEY ("uri", "format")
+        );
+        CREATE TABLE "lease_locks" (
+            "key" TEXT PRIMARY KEY NOT NULL, "holder" TEXT NOT NULL, "expiration" REAL NOT NULL
+        );
+        CREATE TABLE "linked_chunks" (
+            "id" INTEGER, "room_id" BLOB NOT NULL, "previous" INTEGER, "next" INTEGER,
+            "type" TEXT CHECK("type" IN ('E', 'G')) NOT NULL
+        );
+        CREATE UNIQUE INDEX "linked_chunks_id_and_room_id" ON linked_chunks (id, room_id);
+        CREATE TABLE "gaps" (
+            "chunk_id" INTEGER NOT NULL, "room_id" BLOB NOT NULL, "prev_token" BLOB NOT NULL,
+            FOREIGN KEY(chunk_id, room_id) REFERENCES linked_chunks(id, room_id) ON DELETE CASCADE
+        );
+        CREATE TABLE "events" (
+            "chunk_id" INTEGER NOT NULL, "room_id" BLOB NOT NULL, "event_id" TEXT,
+            "content" BLOB NOT NULL, "position" INTEGER NOT NULL,
+            FOREIGN KEY(chunk_id, room_id) REFERENCES linked_chunks(id, room_id) ON DELETE CASCADE
+        );
+        INSERT INTO kv VALUES ('version', x'03');
+        INSERT INTO linked_chunks VALUES (0, x'01', NULL, NULL, 'E');
+        INSERT INTO events VALUES (0, x'01', '$event', x'00', 0);
+        INSERT INTO media VALUES (x'01', x'01', x'00', 0);
+    "#;
+
+    /// Replace the event cache in `dir` with one matrix-sdk 0.9 could have
+    /// left, holding one cached event and one cached media file. `duplicate`
+    /// stores the event a second time, at the next position of the same chunk,
+    /// as 0.9 could.
+    pub(crate) fn write_0_9_event_cache(dir: &Path, duplicate: bool) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("matrix-sdk-event-cache.sqlite3{suffix}")));
+        }
+        let db = rusqlite::Connection::open(dir.join("matrix-sdk-event-cache.sqlite3")).unwrap();
+        db.execute_batch(EVENT_CACHE_0_9).unwrap();
+        if duplicate {
+            db.execute("INSERT INTO events VALUES (0, x'01', '$event', x'00', 1)", []).unwrap();
+        }
     }
 }

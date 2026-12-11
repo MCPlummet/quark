@@ -2973,6 +2973,57 @@ mod tests {
             let opened = open_stored_session(&bad, dir.path().into(), KEY).await;
             assert_eq!(opened.err(), Some(RestoreOutcome::Invalid));
         }
+
+        #[tokio::test]
+        async fn a_0_9_event_cache_upgrades() {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            crate::matrix::client::test_fixtures::write_0_9_event_cache(dir.path(), false);
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn a_0_9_event_cache_holding_an_event_twice_doesnt_block_the_restore() {
+            // 0.9's event cache let an event be stored twice in a room, and
+            // 0.20's migration to version 5 puts a unique index over exactly
+            // that, so the store failed to open on every launch after the
+            // upgrade and took the session with it.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            crate::matrix::client::test_fixtures::write_0_9_event_cache(dir.path(), true);
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+        }
+
+        #[tokio::test]
+        async fn the_event_cache_a_current_client_left_is_kept() {
+            // Only 0.9's caches are discarded; a cache 0.20 wrote survives the
+            // next launch.
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            make_store(dir.path(), &server.uri(), "DEVICEA").await;
+            let db = dir.path().join("matrix-sdk-event-cache.sqlite3");
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("INSERT INTO kv VALUES ('quark-test-marker', x'01')", [])
+                .unwrap();
+
+            let opened =
+                open_stored_session(&session(&server.uri(), "DEVICEA"), dir.path().into(), KEY).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+            let markers: i64 = rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row("SELECT count(*) FROM kv WHERE key = 'quark-test-marker'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(markers, 1);
+        }
     }
 
     /// Minimal GIF header: "GIF89a" + logical screen width/height as LE u16.
