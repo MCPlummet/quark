@@ -65,8 +65,10 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, setting: bool) {
         if !setting {
             window.close_devtools();
         }
+        // Neither block above is built here; this keeps `window` and `setting`
+        // from warning (CI only builds Linux, so it wouldn't catch it).
         #[cfg(not(any(target_os = "linux", debug_assertions, feature = "devtools")))]
-        let _ = window;
+        let _ = (window, setting);
     }
 }
 
