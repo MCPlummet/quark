@@ -44,6 +44,7 @@
   gtk3,
   librsvg,
   openssl,
+  sqlcipher,
   dbus,
   webkitgtk_4_1,
   xdg-utils,
@@ -68,6 +69,27 @@ let
       export WEBKIT_DISABLE_DMABUF_RENDERER=1
     fi
   '';
+
+  # SQLCipher for rusqlite and matrix-sdk-sqlite, which Cargo unifies into one
+  # libsqlite3-sys (see the rusqlite comment in src-tauri/Cargo.toml). Linked from
+  # nixpkgs instead of the copy `bundled-sqlcipher` would compile, so it gets
+  # nixpkgs' SQLite and SQLCipher security fixes.
+  #
+  # The bundled build compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1 and nixpkgs'
+  # does not. matrix-sdk-sqlite 0.9 depends on that default: it runs
+  # `PRAGMA foreign_keys = ON` only on the connection that applies its v3
+  # event-cache migration, and every other pooled connection relies on the
+  # default for the ON DELETE CASCADE from `linked_chunks` to `events` and
+  # `gaps`. Without it, clearing a room's event cache leaves its events behind,
+  # and a reload can pick them up again under a reused chunk id.
+  sqlcipherWithForeignKeys = sqlcipher.overrideAttrs (old: {
+    env = old.env // {
+      NIX_CFLAGS_COMPILE = toString [
+        old.env.NIX_CFLAGS_COMPILE
+        "-DSQLITE_DEFAULT_FOREIGN_KEYS=1"
+      ];
+    };
+  });
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "quark";
@@ -138,6 +160,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   buildInputs = [
     openssl # native-tls for matrix-sdk/reqwest
+    sqlcipherWithForeignKeys # rusqlite + matrix-sdk-sqlite; see its definition
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux ([
     gtk3
@@ -166,6 +189,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   '';
 
   env.OPENSSL_NO_VENDOR = 1;
+  # Link sqlcipherWithForeignKeys above through pkg-config, not the copy
+  # `bundled-sqlcipher` compiles. nixpkgs 26.11's cargo setup hook exports it
+  # too; setting it here makes older nixpkgs link the same way.
+  env.LIBSQLITE3_SYS_USE_PKG_CONFIG = 1;
 
   # CI gates `pnpm test` + `cargo test` already; the sandbox lacks the D-Bus
   # session some backend tests expect.
