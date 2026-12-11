@@ -163,7 +163,19 @@ pub(crate) fn client_builder() -> matrix_sdk::ClientBuilder {
     // uploads them as an encrypted bundle and sends that to each of the
     // invitee's devices, and a failure at any step cancels the invite; joining
     // after an invite would also accept a bundle from the inviter.
-    let builder = Client::builder().with_enable_share_history_on_invite(false);
+    //
+    // A synced message that won't decrypt has its room key fetched from the
+    // server-side key backup, once this device holds the backup key (sent to
+    // it by another of the user's sessions after verification). The SDK's
+    // default downloads nothing. This covers `/sync` only: history Quark loads
+    // through `room.messages()` never reaches the SDK's handler for it.
+    let encryption = matrix_sdk::encryption::EncryptionSettings {
+        backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::AfterDecryptionFailure,
+        ..Default::default()
+    };
+    let builder = Client::builder()
+        .with_enable_share_history_on_invite(false)
+        .with_encryption_settings(encryption);
     #[cfg(target_os = "android")]
     let builder = with_bundled_roots(builder);
     builder
@@ -805,6 +817,54 @@ mod tests {
         let roots = bundled_root_certificates();
         assert!(!roots.is_empty(), "Android would trust no server at all");
         assert_eq!(roots.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    }
+
+    #[tokio::test]
+    async fn a_synced_message_that_wont_decrypt_asks_the_key_backup_for_its_key() {
+        use crate::matrix::test_support::{own_join, TestHomeserver};
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let hs = TestHomeserver::new().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/room_keys/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "version": "1" })))
+            .mount(&hs.server)
+            .await;
+        hs.client.encryption().backups().create().await.expect("create a key backup");
+
+        // A message whose room key this device never received.
+        let undecryptable = json!({
+            "type": "m.room.encrypted",
+            "event_id": "$undecryptable",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "AwgAEhAQ",
+                "sender_key": "SENDERKEYSENDERKEYSENDERKEYSENDERKEYSENDER",
+                "device_id": "OTHERDEVICE",
+                "session_id": "the-missing-session",
+            },
+        });
+        hs.sync(json!({
+            "next_batch": "backup-download-1",
+            "rooms": { "join": { "!backup-download:example.org": {
+                "state": { "events": [own_join()] },
+                "timeline": { "events": [undecryptable] },
+            } } },
+        }))
+        .await;
+
+        // The download is queued and runs after a short delay.
+        for _ in 0..100 {
+            if hs.requests_to("/room_keys/keys/").await > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the key backup was never asked for the missing room key");
     }
 
     #[tokio::test]

@@ -1494,7 +1494,7 @@ The tab strip never scrolls horizontally; long option text is constrained within
 - **Remove session** — delete another device; requires password re-authentication (UIAA).
 - **Verify another user** — enter a `@user:server` Matrix ID to initiate SAS emoji verification with that user's device.
 - **Reset cross-signing** — regenerates cross-signing keys; requires password re-authentication (UIAA).
-- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported.
+- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported, and neither is entering a recovery key. A device gets the backup key only from another of the user's sessions, which sends it after a successful self-verification. From then on, a message that arrives through `/sync` and won't decrypt has its room key fetched from the backup (`BackupDownloadStrategy::AfterDecryptionFailure` in `matrix::client::client_builder`). History loaded through `room.messages()` doesn't: that needs Quark to call `Backups::download_room_key` itself.
 - **Prompt to verify on startup** — toggle (moved here from General).
 - **Log out** — ends the current session and returns to the login screen.
 
