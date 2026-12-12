@@ -1,0 +1,245 @@
+diff --git a/sygnal/apnspushkin.py b/sygnal/apnspushkin.py
+index 9b86a93..8192033 100644
+--- a/sygnal/apnspushkin.py
++++ b/sygnal/apnspushkin.py
+@@ -111,6 +111,7 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
+         "topic",
+         "push_type",
+         "convert_device_token_to_hex",
++        "counts_push_as_alert",
+     } | ConcurrencyLimitedPushkin.UNDERSTOOD_CONFIG_FIELDS
+ 
+     APNS_PUSH_TYPES = {
+@@ -208,6 +209,14 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
+ 
+             self.push_type = self.APNS_PUSH_TYPES[push_type]
+ 
++        # Quark patch: send counts-only pushes (a read receipt moving the badge)
++        # as alert pushes that wake the notification service extension, so it
++        # can clear notifications for rooms read on another device. Off by
++        # default, so other apps on this gateway are unaffected.
++        self.counts_push_as_alert = self.get_config(
++            "counts_push_as_alert", bool, False
++        )
++
+         # without this, aioapns will retry every second forever.
+         self.apns_client.pool.max_connection_attempts = 3
+ 
+@@ -322,6 +331,8 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
+                 payload: Optional[Dict[str, Any]] = self._get_payload_event_id_only(
+                     n, default_payload
+                 )
++            elif self._wants_counts_alert(n, device):
++                payload = self._get_payload_counts_alert(n)
+             else:
+                 payload = self._get_payload_full(n, device, log)
+ 
+@@ -414,6 +425,48 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
+ 
+         return payload
+ 
++    def _wants_counts_alert(self, n: Notification, device: Device) -> bool:
++        """
++        Whether a counts-only notification should go out as an extension-waking
++        alert push, rather than as a badge-only push that runs no code on the
++        device.
++
++        Only for apps that opted in, and only for pushers registered as
++        event_id_only, because those are the ones whose extension resolves
++        content itself.
++        """
++        return (
++            self.counts_push_as_alert
++            and not n.event_id
++            and not n.type
++            and n.counts.unread is not None
++            and device.data is not None
++            and device.data.get("format") == "event_id_only"
++        )
++
++    def _get_payload_counts_alert(self, n: Notification) -> Dict[str, Any]:
++        """
++        A counts-only notification as a mutable-content alert. The extension
++        sees no event_id, reads unread_count, and suppresses the notification.
++
++        It carries the badge, because it replaces the badge-only push that
++        would otherwise have set it; the extension sets the same number on what
++        it hands back. No sound. The alert text only shows if the extension
++        fails to run, so it uses the same placeholder key as the pusher's
++        default payload.
++        """
++        payload: Dict[str, Any] = {
++            "aps": {
++                "mutable-content": 1,
++                "badge": n.counts.unread,
++                "alert": {"loc-key": "Notification", "loc-args": []},
++            },
++            "unread_count": n.counts.unread,
++        }
++        if n.counts.missed_calls is not None:
++            payload["missed_calls"] = n.counts.missed_calls
++        return payload
++
+     def _get_payload_full(
+         self, n: Notification, device: Device, log: NotificationLoggerAdapter
+     ) -> Optional[Dict[str, Any]]:
+diff --git a/tests/test_apns.py b/tests/test_apns.py
+index 6a6653e..7dd9e1f 100644
+--- a/tests/test_apns.py
++++ b/tests/test_apns.py
+@@ -24,6 +24,7 @@ from tests import testutils
+ 
+ PUSHKIN_ID = "com.example.apns"
+ PUSHKIN_ID_WITH_PUSH_TYPE = "com.example.apns.push_type"
++PUSHKIN_ID_COUNTS_ALERT = "com.example.apns.counts_alert"
+ 
+ TEST_CERTFILE_PATH = "/path/to/my/certfile.pem"
+ 
+@@ -49,6 +50,36 @@ DEVICE_EXAMPLE_WITH_BAD_DEFAULT_PAYLOAD = {
+     "data": {"default_payload": None},
+ }
+ 
++DEVICE_EXAMPLE_COUNTS_ALERT = {
++    "app_id": "com.example.apns.counts_alert",
++    "pushkey": "spqr",
++    "pushkey_ts": 42,
++    "data": {
++        "format": "event_id_only",
++        "default_payload": {
++            "aps": {
++                "mutable-content": 1,
++                "sound": "default",
++                "alert": {"loc-key": "Notification", "loc-args": []},
++            }
++        },
++    },
++}
++
++DEVICE_EXAMPLE_EVENT_ID_ONLY = {
++    "app_id": "com.example.apns",
++    "pushkey": "spqr",
++    "pushkey_ts": 42,
++    "data": {"format": "event_id_only"},
++}
++
++DEVICE_EXAMPLE_COUNTS_ALERT_FULL_FORMAT = {
++    "app_id": "com.example.apns.counts_alert",
++    "pushkey": "spqr",
++    "pushkey_ts": 42,
++    "data": {},
++}
++
+ DEVICE_EXAMPLE_FOR_PUSH_TYPE_PUSHKIN = {
+     "app_id": "com.example.apns.push_type",
+     "pushkey": "spqr",
+@@ -73,6 +104,8 @@ class ApnsTestCase(testutils.TestCase):
+         self.apns_pushkin_snotif = MagicMock()
+         test_pushkin = self.get_test_pushkin(PUSHKIN_ID)
+         test_pushkin_push_type = self.get_test_pushkin(PUSHKIN_ID_WITH_PUSH_TYPE)
++        test_pushkin_counts_alert = self.get_test_pushkin(PUSHKIN_ID_COUNTS_ALERT)
++        test_pushkin_counts_alert._send_notification = self.apns_pushkin_snotif  # type: ignore[assignment] # noqa: E501
+         # type safety: using ignore here due to mypy not handling monkeypatching,
+         # see https://github.com/python/mypy/issues/2427
+         test_pushkin._send_notification = self.apns_pushkin_snotif  # type: ignore[assignment] # noqa: E501
+@@ -91,6 +124,11 @@ class ApnsTestCase(testutils.TestCase):
+             "certfile": TEST_CERTFILE_PATH,
+             "push_type": "alert",
+         }
++        config["apps"][PUSHKIN_ID_COUNTS_ALERT] = {
++            "type": "apns",
++            "certfile": TEST_CERTFILE_PATH,
++            "counts_push_as_alert": True,
++        }
+ 
+     def test_payload_truncation(self) -> None:
+         """
+@@ -244,6 +282,89 @@ class ApnsTestCase(testutils.TestCase):
+ 
+         self.assertEqual({"rejected": []}, resp)
+ 
++    def test_counts_only_as_alert_when_opted_in(self) -> None:
++        """
++        An app with counts_push_as_alert gets counts-only notifications as a
++        mutable-content alert carrying unread_count and the badge, with no
++        sound.
++        """
++        method = self.apns_pushkin_snotif
++        method.side_effect = testutils.make_async_magic_mock(
++            NotificationResult("notID", "200")
++        )
++
++        resp = self._request(
++            self._make_dummy_notification_badge_only([DEVICE_EXAMPLE_COUNTS_ALERT])
++        )
++
++        self.assertEqual(1, method.call_count)
++        ((notification_req,), _kwargs) = method.call_args
++        self.assertEqual(
++            {
++                "aps": {
++                    "mutable-content": 1,
++                    "badge": 2,
++                    "alert": {"loc-key": "Notification", "loc-args": []},
++                },
++                "unread_count": 2,
++            },
++            notification_req.message,
++        )
++        self.assertEqual({"rejected": []}, resp)
++
++    def test_counts_only_stays_badge_only_without_the_option(self) -> None:
++        """
++        An app that didn't opt in keeps the badge-only push for counts-only
++        notifications, even to an event_id_only pusher.
++        """
++        method = self.apns_pushkin_snotif
++        method.side_effect = testutils.make_async_magic_mock(
++            NotificationResult("notID", "200")
++        )
++
++        self._request(
++            self._make_dummy_notification_badge_only([DEVICE_EXAMPLE_EVENT_ID_ONLY])
++        )
++
++        ((notification_req,), _kwargs) = method.call_args
++        self.assertEqual({"aps": {"badge": 2}}, notification_req.message)
++
++    def test_counts_alert_needs_an_event_id_only_pusher(self) -> None:
++        """
++        An opted-in app keeps the badge-only push for a pusher that isn't
++        event_id_only, whose client doesn't resolve content itself.
++        """
++        method = self.apns_pushkin_snotif
++        method.side_effect = testutils.make_async_magic_mock(
++            NotificationResult("notID", "200")
++        )
++
++        self._request(
++            self._make_dummy_notification_badge_only(
++                [DEVICE_EXAMPLE_COUNTS_ALERT_FULL_FORMAT]
++            )
++        )
++
++        ((notification_req,), _kwargs) = method.call_args
++        self.assertEqual({"aps": {"badge": 2}}, notification_req.message)
++
++    def test_counts_alert_leaves_event_pushes_alone(self) -> None:
++        """
++        Event pushes on an opted-in app still take the event_id_only path.
++        """
++        method = self.apns_pushkin_snotif
++        method.side_effect = testutils.make_async_magic_mock(
++            NotificationResult("notID", "200")
++        )
++
++        self._request(
++            self._make_dummy_notification_event_id_only([DEVICE_EXAMPLE_COUNTS_ALERT])
++        )
++
++        ((notification_req,), _kwargs) = method.call_args
++        self.assertIn("event_id", notification_req.message)
++        self.assertEqual(1, notification_req.message["aps"]["mutable-content"])
++
+     def test_expected_full_with_default_payload(self) -> None:
+         """
+         Tests the expected fallback case: a good response from APNS means we pass on
