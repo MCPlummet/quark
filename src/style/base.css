@@ -249,6 +249,12 @@ body.quark-modal-open .input-bar__field {
   border-radius: var(--icon-radius);
 }
 
+/* A shortcut tab's room avatar or profile picture is usually a photo, drawn
+   edge to edge like the room header's rather than letterboxed like a logo. */
+.space-strip__item--room .space-strip__icon {
+  object-fit: cover;
+}
+
 .space-strip__divider {
   width: 20px;
   height: var(--border-width);
@@ -309,9 +315,11 @@ body.quark-modal-open .input-bar__field {
   flex-shrink: 0;
 }
 
-/* Pushes the directory button to the right edge in both the desktop header and
- * the mobile one, which is already a flex row with a ◀ pseudo-element. */
+/* Takes the free width, pushing the sort and `+` buttons to the right edge in
+ * both the desktop header and the mobile one, which is already a flex row with
+ * a ◀ pseudo-element. */
 .room-list__header-label {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -319,7 +327,7 @@ body.quark-modal-open .input-bar__field {
 }
 
 .room-list__header-btn {
-  margin-left: auto;
+  margin-left: 6px;
   flex-shrink: 0;
   background: transparent;
   border: none;
@@ -332,6 +340,35 @@ body.quark-modal-open .input-bar__field {
 }
 
 .room-list__header-btn:hover {
+  color: var(--accent-primary);
+}
+
+/* The tab's sort: lower-case like the rest of the chrome, beside the `+`. */
+.room-list__header-sort {
+  flex-shrink: 0;
+  margin-left: 6px;
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  color: var(--roomlist-muted);
+  font-family: var(--font-family);
+  font-size: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.room-list__header-sort:hover {
+  color: var(--accent-primary);
+}
+
+.room-list__header-sort[hidden] {
+  display: none;
+}
+
+body.quark-mobile .room-list__header-sort {
+  min-height: 44px;
   color: var(--accent-primary);
 }
 
@@ -413,7 +450,10 @@ body.quark-room-dragging * {
 .room-list__item--unread {
   color: var(--roomlist-unread);
   text-shadow: 0 0 4px color-mix(in srgb, var(--roomlist-unread) 15%, transparent);
-  animation: unread-pulse 2s ease-in-out infinite;
+  /* A few pulses, then still. A room can stay unread for hours, and an infinite
+     pulse kept an otherwise idle window producing frames the whole time. A
+     re-render of the list (new activity) starts the pulse again. */
+  animation: unread-pulse 2s ease-in-out 3;
 }
 
 .room-list__item--muted {
@@ -1474,6 +1514,208 @@ body.quark-room-dragging * {
   opacity: 0.85;
 }
 
+/* ── Code: inline `code` and fenced blocks ───────────────────────────────── */
+
+/* `.message-html` is added by renderFormattedBody to every body it renders,
+   on every surface, so these rules don't need the list of body classes the
+   rules above repeat. Message text is set in the sans --font-family-messages;
+   without this, <code> falls back to the browser's monospace rather than the
+   theme's. Colours come from --code-* and --syntax-* (a theme's
+   [colors.syntax] table, defaults in vars.css) and never from the white-alpha
+   --surface-* tints, which disappear on the light themes. */
+.message-html code,
+.message-html pre {
+  font-family: var(--font-family);
+  /* A monospace face at the message size reads larger than the sans around it. */
+  font-size: 0.92em;
+  color: var(--code-fg);
+  background-color: var(--code-bg);
+}
+
+.message-html code {
+  padding: 0 0.3em;
+  border-radius: 2px;
+}
+
+/* Blocks wrap instead of scrolling sideways. .timeline clips anything wider
+   (overflow-x: hidden), and a scrolling <pre> would be one more native
+   scrollbar for WebKitGTK to paint over open dialogs (#32), a sideways swipe
+   that on mobile opens the room drawer instead, and a scroller no key can
+   reach. The UA's `white-space: pre` would otherwise beat the bodies' pre-wrap. */
+.message-html pre {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--code-border);
+  border-radius: 3px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  tab-size: 4;
+}
+
+/* The block draws the box; its <code> is just the text (and mustn't shrink a
+   second time: 0.92em of 0.92em). */
+.message-html pre code {
+  font-size: inherit;
+  padding: 0;
+  border-radius: 0;
+  color: inherit;
+  background: none;
+}
+
+/* A link labelled with code (`[`foo()`](…)`) keeps the link colour: being
+   clickable matters more than being code, and the box still says code. */
+.message-html a code {
+  color: inherit;
+}
+
+/* Token colours, applied by ui/code_highlight.ts. highlight.js puts a scope's
+   sub-scopes on the same span (`hljs-title function_`), so the compound
+   selectors below outrank the bare ones by specificity, not by source order.
+   Colour only: a block is highlighted after its body has laid out (once its
+   grammar's chunk loads), so a token must not change size and shift the
+   timeline. Markdown's emphasis and strong are the one exception — the style
+   is their meaning. */
+.message-html code.hljs .hljs-comment,
+.message-html code.hljs .hljs-quote {
+  color: var(--syntax-comment);
+}
+
+.message-html code.hljs .hljs-keyword,
+.message-html code.hljs .hljs-meta .hljs-keyword,
+.message-html code.hljs .hljs-template-tag {
+  color: var(--syntax-keyword);
+}
+
+.message-html code.hljs .hljs-string,
+.message-html code.hljs .hljs-meta .hljs-string,
+.message-html code.hljs .hljs-code {
+  color: var(--syntax-string);
+}
+
+.message-html code.hljs .hljs-number {
+  color: var(--syntax-number);
+}
+
+.message-html code.hljs .hljs-literal,
+.message-html code.hljs .hljs-symbol,
+.message-html code.hljs .hljs-variable.constant_,
+.message-html code.hljs .hljs-formula {
+  color: var(--syntax-constant);
+}
+
+.message-html code.hljs .hljs-built_in,
+.message-html code.hljs .hljs-variable.language_ {
+  color: var(--syntax-builtin);
+}
+
+.message-html code.hljs .hljs-type,
+.message-html code.hljs .hljs-title.class_,
+.message-html code.hljs .hljs-title.class_.inherited__ {
+  color: var(--syntax-type);
+}
+
+.message-html code.hljs .hljs-title,
+.message-html code.hljs .hljs-title.function_,
+.message-html code.hljs .hljs-title.function_.invoke__ {
+  color: var(--syntax-function);
+}
+
+.message-html code.hljs .hljs-variable,
+.message-html code.hljs .hljs-template-variable,
+.message-html code.hljs .hljs-params {
+  color: var(--syntax-variable);
+}
+
+.message-html code.hljs .hljs-attr,
+.message-html code.hljs .hljs-attribute,
+.message-html code.hljs .hljs-property,
+.message-html code.hljs .hljs-selector-attr,
+.message-html code.hljs .hljs-selector-pseudo {
+  color: var(--syntax-attribute);
+}
+
+.message-html code.hljs .hljs-name,
+.message-html code.hljs .hljs-selector-tag,
+.message-html code.hljs .hljs-selector-id,
+.message-html code.hljs .hljs-selector-class {
+  color: var(--syntax-tag);
+}
+
+/* `hljs-tag` is the whole `<a href="…">`; its name and attributes carry their
+   own colours, which leaves this one on the brackets. */
+.message-html code.hljs .hljs-punctuation,
+.message-html code.hljs .hljs-tag {
+  color: var(--syntax-punctuation);
+}
+
+.message-html code.hljs .hljs-operator {
+  color: var(--syntax-operator);
+}
+
+.message-html code.hljs .hljs-char.escape_ {
+  color: var(--syntax-escape);
+}
+
+/* An interpolation (`${…}`) sits inside its string's span; give it the plain
+   code colour back so it reads as code, not as more string. */
+.message-html code.hljs .hljs-subst {
+  color: var(--code-fg);
+}
+
+.message-html code.hljs .hljs-meta,
+.message-html code.hljs .hljs-meta.prompt_,
+.message-html code.hljs .hljs-doctag {
+  color: var(--syntax-meta);
+}
+
+.message-html code.hljs .hljs-regexp,
+.message-html code.hljs .hljs-link {
+  color: var(--syntax-regexp);
+}
+
+.message-html code.hljs .hljs-section,
+.message-html code.hljs .hljs-bullet {
+  color: var(--syntax-section);
+}
+
+.message-html code.hljs .hljs-addition {
+  color: var(--syntax-addition);
+}
+
+.message-html code.hljs .hljs-deletion {
+  color: var(--syntax-deletion);
+}
+
+.message-html code.hljs .hljs-emphasis {
+  font-style: italic;
+}
+
+.message-html code.hljs .hljs-strong {
+  font-weight: bold;
+}
+
+/* An unrevealed spoiler hides its text by painting it transparent on a solid
+   bar (.message__spoiler, below). Code's own colours would punch a hole in
+   that bar the shape of the hidden text — and the composer puts <code> right
+   inside a spoiler: ||`hunter2`|| — so code takes the spoiler's colours until
+   it's revealed. The bar is painted on the code itself rather than left to
+   show through, because the inline spoiler's bar doesn't reach behind a
+   block: a <pre> would otherwise be an empty space with nothing to say it can
+   be revealed. Token colours outrank this, so tokens are hidden outright
+   instead, as the spoiler's custom emoji are. */
+.message-html .message__spoiler:not(.message__spoiler--revealed) :is(code, pre) {
+  color: transparent;
+  background: var(--fg);
+  border-color: transparent;
+}
+
+.message-html .message__spoiler:not(.message__spoiler--revealed) code.hljs * {
+  visibility: hidden;
+}
+
 /* Text-select mode: caret is placed inside this message body via `o`. */
 .message__body--text-select {
   outline: 1px dashed color-mix(in srgb, var(--cursor) 60%, transparent);
@@ -2101,10 +2343,11 @@ img[data-mx-emoticon] {
   cursor: default;
 }
 
-/* Themed hover card listing every reader + time. Matches the popover vocabulary
-   used by the context menu (bg/border/shadow/fonts) for a consistent terminal
-   look, rather than the unstyled native `title` tooltip. */
-.read-receipts-tooltip {
+/* Themed hover card listing a message's readers (with times) or the users
+   behind a reaction. Matches the popover vocabulary used by the context menu
+   (bg/border/shadow/fonts) for a consistent terminal look, rather than the
+   unstyled native `title` tooltip. */
+.user-list-card {
   position: fixed;
   z-index: 10000;
   background: var(--bg);
@@ -2115,10 +2358,10 @@ img[data-mx-emoticon] {
   max-width: 280px;
   color: var(--fg);
   font-size: calc(var(--font-size) - 1px);
-  pointer-events: none;  /* display only — never steal hover from the cluster */
+  pointer-events: none;  /* display only — never steal hover from its anchor */
 }
 
-.read-receipts-tooltip__title {
+.user-list-card__title {
   color: var(--msg-own);   /* matches .message-group__sender--own */
   font-size: calc(var(--font-size) - 2px);
   letter-spacing: 0.05em;
@@ -2126,27 +2369,41 @@ img[data-mx-emoticon] {
   margin-bottom: 5px;
 }
 
-.read-receipts-tooltip__row {
+/* A custom emoji reaction's image, leading the title like a Unicode glyph. */
+.user-list-card__emoji {
+  height: 1.4em;
+  width: auto;
+  vertical-align: middle;
+  margin-right: 4px;
+}
+
+.user-list-card__row {
   display: flex;
   align-items: center;
   gap: 7px;
   padding: 2px 0;
 }
 
-.read-receipts-tooltip__name {
+.user-list-card__name {
   color: var(--fg);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.read-receipts-tooltip__time {
+.user-list-card__detail {
   margin-left: auto;
   padding-left: 12px;
   flex-shrink: 0;
   color: var(--msg-timestamp);
   font-size: calc(var(--font-size) - 2px);
   white-space: nowrap;
+}
+
+.user-list-card__more {
+  color: var(--msg-timestamp);
+  font-size: calc(var(--font-size) - 2px);
+  padding-top: 3px;
 }
 
 /* Lift clear of the reaction chips when a message has both — the chips hang on
@@ -6446,6 +6703,178 @@ body.quark-mobile .create-room-dialog__actions .settings-dialog__btn {
   padding: 6px 16px;
 }
 
+/* ── Room-list tabs dialog ───────────────────────────────────────────────── */
+
+.tabs-dialog .settings-dialog__panel {
+  width: min(720px, calc(100vw - 40px));
+  max-height: min(620px, calc(100vh - 60px));
+}
+
+.tabs-dialog__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.tabs-dialog__side {
+  display: flex;
+  flex-direction: column;
+  width: 200px;
+  flex-shrink: 0;
+  border-right: var(--border-width) solid var(--border-color);
+}
+
+.tabs-dialog__list {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 6px 0;
+}
+
+.tabs-dialog__group {
+  color: var(--roomlist-muted);
+  font-size: calc(var(--font-size) - 2px);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 6px 10px 2px;
+}
+
+.tabs-dialog__item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  cursor: pointer;
+  outline: none;
+}
+
+.tabs-dialog__item:hover {
+  background-color: var(--roomlist-active-bg);
+}
+
+.tabs-dialog__item:focus {
+  box-shadow: inset 0 0 0 var(--focus-width) var(--focus-color);
+}
+
+.tabs-dialog__item--selected {
+  background-color: var(--roomlist-active-bg);
+  color: var(--roomlist-active-fg);
+}
+
+.tabs-dialog__item--hidden .tabs-dialog__icon,
+.tabs-dialog__item--hidden .tabs-dialog__name {
+  opacity: 0.5;
+}
+
+.tabs-dialog__icon {
+  width: 1.5em;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.tabs-dialog__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tabs-dialog__list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  border-top: var(--border-width) solid var(--border-color);
+}
+
+.tabs-dialog__list-actions .settings-dialog__btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.tabs-dialog__editor {
+  padding: 10px 14px;
+}
+
+.tabs-dialog__editor .settings-dialog__label {
+  min-width: 64px;
+}
+
+.tabs-dialog__editor .settings-dialog__text-input,
+.tabs-dialog__editor .settings-dialog__select {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The row-wide input rule would stretch the icon box to the name's width. */
+.tabs-dialog__editor .settings-dialog__row input.tabs-dialog__icon-input {
+  flex: 0 0 3.5em;
+  width: 3.5em;
+  text-align: center;
+}
+
+/* A checkbox row inside a labelled row: drop its own padding. */
+.tabs-dialog__editor .settings-dialog__row .settings-dialog__row {
+  padding: 0;
+}
+
+.tabs-dialog__flags,
+.tabs-dialog__spaces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  min-width: 0;
+}
+
+/* `display: flex` on rows would otherwise beat the hidden attribute. */
+.tabs-dialog__editor [hidden] {
+  display: none;
+}
+
+.tabs-dialog__hint {
+  color: var(--roomlist-muted);
+}
+
+.tabs-dialog__actions {
+  justify-content: flex-end;
+  padding: 8px 0 0;
+}
+
+body.quark-mobile .tabs-dialog__body {
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+body.quark-mobile .tabs-dialog__side {
+  width: auto;
+  border-right: none;
+  border-bottom: var(--border-width) solid var(--border-color);
+}
+
+body.quark-mobile .tabs-dialog__list {
+  max-height: 40vh;
+}
+
+body.quark-mobile .tabs-dialog__item {
+  min-height: 40px;
+}
+
+body.quark-mobile .tabs-dialog__editor .settings-dialog__row {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+body.quark-mobile .tabs-dialog__editor .settings-dialog__text-input,
+body.quark-mobile .tabs-dialog__editor .settings-dialog__select {
+  min-height: 40px;
+  /* iOS zooms into any control under 16px. */
+  font-size: max(16px, var(--font-size));
+}
+
+body.quark-mobile .tabs-dialog .settings-dialog__btn {
+  min-height: 44px;
+  padding: 6px 12px;
+}
+
 /* ── Quick navigation palette ─────────────────────────────────────────────── */
 
 .command-palette {
@@ -7073,15 +7502,114 @@ body.quark-mobile .create-room-dialog__actions .settings-dialog__btn {
 
 /* ── Context Menu ───────────────────────────────────────────────────────────── */
 
+/* Squared off, not rounded: the menu reads as menu chrome, not as a chat item.
+ * The edge stays --border-color rather than the compose box's accent-tinted
+ * one so there is no visual rhyme with the thing that was right-clicked. */
 .context-menu {
   position: fixed;
   z-index: 10000;
   background: var(--bg);
   border: var(--border-width) solid var(--border-color);
-  min-width: 180px;
-  padding: 3px 0;
+  min-width: 264px;
+  max-width: 380px;
+  /* Header and section strips are full-bleed, so the shell carries no padding. */
+  padding: 0;
   outline: none;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--border-color);
+  /* The compose menu is long; never let it run off the viewport. */
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+/* Header bar — same shape as .settings-dialog's title strip. */
+.context-menu__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 12px;
+  border-bottom: var(--border-width) solid var(--border-color);
+  background: var(--surface-subtle);
+  user-select: none;
+}
+
+.context-menu__title {
+  color: var(--accent-primary);
+  font-size: calc(var(--font-size) - 1px);
+  font-weight: bold;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-menu__esc {
+  color: var(--msg-timestamp);
+  font-size: calc(var(--font-size) - 2px);
+  opacity: 0.5;
+  flex-shrink: 0;
+}
+
+/* Section header — the grouped replacement for a bare separator. */
+.context-menu__section {
+  padding: 4px 10px 2px;
+  background: var(--surface-dim);
+  border-top: var(--border-width) solid var(--border-color);
+  border-bottom: var(--border-width) solid var(--border-color);
+  color: var(--roomlist-muted);
+  font-size: calc(var(--font-size) - 2px);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+/* The header bar already draws that hairline. */
+.context-menu__header + .context-menu__section {
+  border-top: none;
+}
+
+/* Formatting toggles — squared and stretched to fill the menu width rather
+ * than floating as pills. Equal-width flex children rather than a grid whose
+ * track count comes from a custom property: `repeat(var(…), 1fr)` needs
+ * var() substitution inside repeat(), which WebKitGTK has historically not
+ * handled, and this renders identically for any number of chips. */
+.context-menu__chips {
+  display: flex;
+  gap: 4px;
+  padding: 8px 10px;
+}
+
+.context-menu__chip {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0;
+  background: var(--bg);
+  border: var(--border-width) solid var(--reaction-border);
+  border-radius: 0;
+  color: var(--fg);
+  font-family: var(--font-family);
+  font-size: calc(var(--font-size) - 1px);
+  line-height: 1;
+  cursor: pointer;
+  outline: none;
+}
+
+.context-menu__chip--accent {
+  color: var(--accent-secondary);
+}
+
+/* The marker is already applied to the selection. */
+.context-menu__chip--active {
+  background: var(--reaction-own-bg);
+  border-color: var(--accent-primary);
+}
+
+.context-menu__chip:hover,
+.context-menu__chip--focus,
+.context-menu__chip:focus {
+  border-color: var(--accent-primary);
 }
 
 .context-menu__item {
@@ -7097,10 +7625,35 @@ body.quark-mobile .create-room-dialog__actions .settings-dialog__btn {
   font-size: var(--font-size);
 }
 
-.context-menu__item--active,
-.context-menu__item:focus {
-  background: var(--accent);
-  color: var(--surface);
+.context-menu__item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --accent / --surface were never real tokens, so the highlighted row had no
+ * background at all. The menu's own palette is accent-primary on --bg. */
+.context-menu__item--active:not(.context-menu__item--disabled),
+.context-menu__item:focus:not(.context-menu__item--disabled) {
+  background: var(--accent-primary);
+  color: var(--bg);
+}
+
+.context-menu__item--danger {
+  color: var(--accent-error);
+}
+
+.context-menu__item--danger.context-menu__item--active,
+.context-menu__item--danger:focus {
+  background: var(--accent-error);
+  color: var(--bg);
+}
+
+/* Shown rather than omitted so the row's absence never reads as a missing
+ * feature — e.g. Edit/Delete on someone else's message. */
+.context-menu__item--disabled {
+  color: var(--msg-system);
+  cursor: not-allowed;
 }
 
 .context-menu__item-hint {
@@ -7109,9 +7662,13 @@ body.quark-mobile .create-room-dialog__actions .settings-dialog__btn {
   flex-shrink: 0;
 }
 
-.context-menu__item--active .context-menu__item-hint,
-.context-menu__item:focus .context-menu__item-hint {
-  color: var(--surface);
+.context-menu__item--disabled .context-menu__item-hint {
+  color: var(--msg-timestamp);
+}
+
+.context-menu__item--active:not(.context-menu__item--disabled) .context-menu__item-hint,
+.context-menu__item:focus:not(.context-menu__item--disabled) .context-menu__item-hint {
+  color: var(--bg);
   opacity: 0.7;
 }
 
@@ -7988,8 +8545,9 @@ body.quark-mobile .message__link {
   border-right: none !important;
   border-bottom: none !important;
   border-top: var(--border-width) solid var(--accent-primary) !important;
-  padding: 4px 0 !important;
+  padding: 0 !important;
   padding-bottom: max(4px, env(safe-area-inset-bottom)) !important;
+  max-height: 75vh !important;
   animation: context-menu-sheet-in 140ms ease;
 }
 
@@ -8002,6 +8560,30 @@ body.quark-mobile .message__link {
 .context-menu--mobile .context-menu__item-hint {
   /* Keybinding hints are noise on touch — hide them. */
   display: none;
+}
+
+/* The header doubles as the sheet's grab handle, so it stays put while the
+ * (potentially long) body scrolls under it. */
+.context-menu--mobile .context-menu__header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px 18px;
+  font-size: calc(var(--font-size) + 1px);
+}
+
+.context-menu--mobile .context-menu__section {
+  padding: 8px 18px 6px;
+}
+
+.context-menu--mobile .context-menu__chips {
+  gap: 6px;
+  padding: 10px 14px;
+}
+
+.context-menu--mobile .context-menu__chip {
+  height: 44px;
+  font-size: calc(var(--font-size) + 1px);
 }
 
 .context-menu--mobile .context-menu__separator {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use matrix_sdk::config::RequestConfig;
-use matrix_sdk::ruma::api::client::error::{ErrorKind, RetryAfter};
+use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
 use matrix_sdk::ruma::UserId;
 use matrix_sdk::{Client, HttpError};
 use serde::{Deserialize, Serialize};
@@ -31,70 +31,68 @@ const UNSTABLE_FEATURES: [&str; 2] = ["uk.tcpip.msc4133", "uk.tcpip.msc4133.stab
 
 // ── Endpoints ────────────────────────────────────────────────────────────────
 //
-// ruma 0.12 predates extended profiles, so the endpoints are declared here —
-// by hand rather than with ruma's `#[request]` macros, which only emit their
-// trait impls behind a `client` cargo feature this crate doesn't have.
-//
-// The stable variants list their path under `1.0` so ruma always picks it,
-// whatever the server advertises in `/versions`: whether the server knows the
-// route is decided by trying it (`M_UNRECOGNIZED` falls back to unstable).
+// Declared by hand, not with ruma's own `get/set/delete_profile_field`. Those
+// pick their path from `/versions`, so on any server advertising Matrix 1.1 or
+// later they always take the stable route. Whether a server really knows the
+// route is decided here by trying it: `M_UNRECOGNIZED` falls back to unstable.
+// Each endpoint is therefore one fixed path (`SinglePath`), never a history.
 
 mod wire {
+    use std::convert::Infallible;
     use std::marker::PhantomData;
 
-    use matrix_sdk::ruma::api::client::Error as ApiError;
-    use matrix_sdk::ruma::api::error::{FromHttpResponseError, IntoHttpError};
-    use matrix_sdk::ruma::api::{
-        EndpointError, IncomingResponse, MatrixVersion, Metadata, OutgoingRequest, SendAccessToken,
-    };
+    use matrix_sdk::ruma::api::auth_scheme::AccessToken;
+    use matrix_sdk::ruma::api::error::{DeserializationError, Error as ApiError, IntoHttpError};
+    use matrix_sdk::ruma::api::path_builder::SinglePath;
+    use matrix_sdk::ruma::api::{IncomingResponse, Metadata, OutgoingBody, OutgoingRequest};
     use matrix_sdk::ruma::exports::bytes::BufMut;
     use matrix_sdk::ruma::exports::http;
-    use matrix_sdk::ruma::serde::json_to_buf;
-    use matrix_sdk::ruma::{metadata, OwnedUserId};
+    use matrix_sdk::ruma::serde::slice_to_buf;
+    use matrix_sdk::ruma::OwnedUserId;
     use serde_json::{Map, Value};
 
-    /// One profile endpoint: method, path and auth.
+    /// One profile endpoint: method, path and whether it is rate limited.
     pub trait Endpoint: Clone + std::fmt::Debug + Send + Sync + 'static {
-        const METADATA: Metadata;
+        const METHOD: http::Method;
+        const RATE_LIMITED: bool;
+        const PATH: SinglePath;
     }
 
-    /// `GET /_matrix/client/v3/profile/{userId}` — every server has it; one
+    /// `GET /_matrix/client/v3/profile/{userId}`. Every server has it, and one
     /// without extended profiles just leaves custom fields out, so reads need
     /// no unstable fallback.
     #[derive(Clone, Debug)]
     pub struct GetProfile;
     impl Endpoint for GetProfile {
-        const METADATA: Metadata = metadata! {
-            method: GET,
-            rate_limited: false,
-            authentication: AccessToken,
-            history: { 1.0 => "/_matrix/client/v3/profile/:user_id", }
-        };
+        const METHOD: http::Method = http::Method::GET;
+        const RATE_LIMITED: bool = false;
+        const PATH: SinglePath = SinglePath::new("/_matrix/client/v3/profile/{user_id}");
     }
 
     macro_rules! field_endpoint {
-        ($name:ident, $method:ident, $($history:tt)*) => {
+        ($name:ident, $method:ident, $path:literal) => {
             #[derive(Clone, Debug)]
             pub struct $name;
             impl Endpoint for $name {
-                const METADATA: Metadata = metadata! {
-                    method: $method,
-                    rate_limited: true,
-                    authentication: AccessToken,
-                    history: { $($history)* }
-                };
+                const METHOD: http::Method = http::Method::$method;
+                const RATE_LIMITED: bool = true;
+                const PATH: SinglePath = SinglePath::new($path);
             }
         };
     }
 
-    field_endpoint!(SetStable, PUT,
-        1.0 => "/_matrix/client/v3/profile/:user_id/tel.quark.usercolor",);
-    field_endpoint!(SetUnstable, PUT,
-        unstable => "/_matrix/client/unstable/uk.tcpip.msc4133/profile/:user_id/tel.quark.usercolor",);
-    field_endpoint!(DeleteStable, DELETE,
-        1.0 => "/_matrix/client/v3/profile/:user_id/tel.quark.usercolor",);
-    field_endpoint!(DeleteUnstable, DELETE,
-        unstable => "/_matrix/client/unstable/uk.tcpip.msc4133/profile/:user_id/tel.quark.usercolor",);
+    field_endpoint!(SetStable, PUT, "/_matrix/client/v3/profile/{user_id}/tel.quark.usercolor");
+    field_endpoint!(
+        SetUnstable,
+        PUT,
+        "/_matrix/client/unstable/uk.tcpip.msc4133/profile/{user_id}/tel.quark.usercolor"
+    );
+    field_endpoint!(DeleteStable, DELETE, "/_matrix/client/v3/profile/{user_id}/tel.quark.usercolor");
+    field_endpoint!(
+        DeleteUnstable,
+        DELETE,
+        "/_matrix/client/unstable/uk.tcpip.msc4133/profile/{user_id}/tel.quark.usercolor"
+    );
 
     /// A request to endpoint `E` about `user_id`, with an optional JSON body.
     #[derive(Clone, Debug)]
@@ -110,34 +108,50 @@ mod wire {
         }
     }
 
-    impl<E: Endpoint> OutgoingRequest for ProfileRequest<E> {
-        type EndpointError = ApiError;
-        type IncomingResponse = ProfileResponse;
-        const METADATA: Metadata = E::METADATA;
+    impl<E: Endpoint> Metadata for ProfileRequest<E> {
+        const METHOD: http::Method = E::METHOD;
+        const RATE_LIMITED: bool = E::RATE_LIMITED;
+        type Authentication = AccessToken;
+        type PathBuilder = SinglePath;
+        const PATH_BUILDER: SinglePath = E::PATH;
+    }
 
-        fn try_into_http_request<T: Default + BufMut>(
-            self,
-            base_url: &str,
-            access_token: SendAccessToken<'_>,
-            considering_versions: &'_ [MatrixVersion],
-        ) -> Result<http::Request<T>, IntoHttpError> {
-            let url = E::METADATA.make_endpoint_url(considering_versions, base_url, &[&self.user_id], "")?;
-            let mut request = http::Request::builder()
-                .method(E::METADATA.method)
-                .uri(url)
-                .header(http::header::CONTENT_TYPE, "application/json");
-            if let Some((name, value)) = E::METADATA.authorization_header(access_token)? {
-                request = request.header(name, value);
-            }
-            let body = match &self.body {
-                Some(json) => json_to_buf(json)?,
-                None => T::default(),
-            };
-            Ok(request.body(body)?)
+    /// A JSON body, or none at all. ruma ships only empty and raw-bytes bodies.
+    pub struct JsonBody(Option<Vec<u8>>);
+
+    impl OutgoingBody for JsonBody {
+        type Error = Infallible;
+
+        fn content_type(&self) -> Option<http::HeaderValue> {
+            self.0.as_ref().map(|_| http::HeaderValue::from_static("application/json"))
+        }
+
+        fn try_into_buf<T: Default + BufMut + AsRef<[u8]>>(self) -> Result<T, Infallible> {
+            Ok(self.0.map(|bytes| slice_to_buf(&bytes)).unwrap_or_default())
         }
     }
 
-    /// Any of these endpoints' replies, kept as raw JSON.
+    impl<E: Endpoint> OutgoingRequest for ProfileRequest<E> {
+        type Body = JsonBody;
+        type EndpointError = ApiError;
+        type IncomingResponse = ProfileResponse;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: (),
+        ) -> Result<http::Request<JsonBody>, IntoHttpError> {
+            let url = Self::make_endpoint_url(path_builder_input, base_url, &[&self.user_id], "")?;
+            let body = match &self.body {
+                Some(json) => Some(serde_json::to_vec(json)?),
+                None => None,
+            };
+            Ok(http::Request::builder().method(E::METHOD).uri(url).body(JsonBody(body))?)
+        }
+    }
+
+    /// Any of these endpoints' replies, kept as raw JSON. Error statuses never
+    /// reach here: ruma turns a 4xx/5xx into `ApiError` before calling this.
     #[derive(Debug)]
     pub struct ProfileResponse {
         pub body: Map<String, Value>,
@@ -146,13 +160,10 @@ mod wire {
     impl IncomingResponse for ProfileResponse {
         type EndpointError = ApiError;
 
-        fn try_from_http_response<T: AsRef<[u8]>>(
-            response: http::Response<T>,
-        ) -> Result<Self, FromHttpResponseError<ApiError>> {
-            if response.status().as_u16() >= 400 {
-                return Err(FromHttpResponseError::Server(ApiError::from_http_response(response)));
-            }
-            let bytes = response.body().as_ref();
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            let bytes = *response.body();
             let body = if bytes.is_empty() { Map::new() } else { serde_json::from_slice(bytes)? };
             Ok(Self { body })
         }
@@ -184,7 +195,7 @@ fn classify(e: &HttpError) -> FetchError {
         Some(ErrorKind::NotFound) => FetchError::NotFound,
         Some(ErrorKind::Unrecognized) => FetchError::Unrecognized,
         Some(ErrorKind::Forbidden { .. }) => FetchError::Forbidden,
-        Some(ErrorKind::LimitExceeded { retry_after }) => FetchError::Overloaded(retry_after.as_ref().map(retry_secs)),
+        Some(ErrorKind::LimitExceeded(data)) => FetchError::Overloaded(data.retry_after.as_ref().map(retry_secs)),
         _ => match e.as_client_api_error().map(|api| api.status_code.as_u16()) {
             // A bare 405 (no errcode) is a proxy or server that has the path
             // for other methods only — the route isn't there for this one.
@@ -218,7 +229,7 @@ fn once() -> Option<RequestConfig> {
 /// isn't a valid color, or when the profile doesn't exist.
 pub async fn fetch_color(client: &Client, user_id: &UserId) -> Result<Option<String>, FetchError> {
     let request = ProfileRequest::<GetProfile>::new(user_id.to_owned(), None);
-    match client.send(request, once()).await {
+    match client.send(request).with_request_config(once()).await {
         Ok(response) => Ok(response
             .body
             .get(FIELD)
@@ -255,7 +266,7 @@ pub fn can_set_from_capability(cap: Option<&JsonValue>) -> Option<bool> {
 /// `can_set_from_capability` for this account's homeserver; `None` on any error.
 pub async fn own_can_set(client: &Client) -> Option<bool> {
     use matrix_sdk::ruma::api::client::discovery::get_capabilities::v3::Request;
-    let response = client.send(Request::new(), once()).await.ok()?;
+    let response = client.send(Request::new()).with_request_config(once()).await.ok()?;
     let caps = &response.capabilities;
     CAPABILITIES
         .iter()
@@ -277,10 +288,10 @@ pub async fn set_own_color(client: &Client, color: Option<&str>) -> Result<Optio
         let (client, me, body) = (client.clone(), me.clone(), body.clone());
         async move {
             match (body, unstable) {
-                (Some(b), false) => client.send(ProfileRequest::<SetStable>::new(me, Some(b)), once()).await,
-                (Some(b), true) => client.send(ProfileRequest::<SetUnstable>::new(me, Some(b)), once()).await,
-                (None, false) => client.send(ProfileRequest::<DeleteStable>::new(me, None), once()).await,
-                (None, true) => client.send(ProfileRequest::<DeleteUnstable>::new(me, None), once()).await,
+                (Some(b), false) => client.send(ProfileRequest::<SetStable>::new(me, Some(b))).with_request_config(once()).await,
+                (Some(b), true) => client.send(ProfileRequest::<SetUnstable>::new(me, Some(b))).with_request_config(once()).await,
+                (None, false) => client.send(ProfileRequest::<DeleteStable>::new(me, None)).with_request_config(once()).await,
+                (None, true) => client.send(ProfileRequest::<DeleteUnstable>::new(me, None)).with_request_config(once()).await,
             }
             .map(|_| ())
         }
@@ -320,11 +331,11 @@ pub fn versions_advertise_fields(versions: &[String], unstable: &BTreeMap<String
 /// it about every sender would be load with no possible answer.
 pub async fn server_supports_fields(client: &Client) -> Option<bool> {
     use matrix_sdk::ruma::api::client::discovery::{get_capabilities, get_supported_versions};
-    let versions = client.send(get_supported_versions::Request::new(), once()).await.ok()?;
+    let versions = client.send(get_supported_versions::Request::new()).with_request_config(once()).await.ok()?;
     if versions_advertise_fields(&versions.versions, &versions.unstable_features) {
         return Some(true);
     }
-    let caps = client.send(get_capabilities::v3::Request::new(), once()).await.ok()?;
+    let caps = client.send(get_capabilities::v3::Request::new()).with_request_config(once()).await.ok()?;
     Some(CAPABILITIES.iter().any(|name| caps.capabilities.get(name).is_some()))
 }
 

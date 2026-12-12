@@ -470,7 +470,7 @@ int main(int argc, char * argv[]) {
         // user to quit and relaunch. Unlock covers the case where the app stays
         // in the background; DidBecomeActive above covers the user opening it.
         [NSNotificationCenter.defaultCenter
-            addObserverForName:UIApplicationProtectedDataDidBecomeAvailableNotification
+            addObserverForName:UIApplicationProtectedDataDidBecomeAvailable
                         object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
