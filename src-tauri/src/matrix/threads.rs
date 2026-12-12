@@ -1,4 +1,4 @@
-use crate::matrix::timeline::{convert_raw_message_like, TimelineEvent};
+use crate::matrix::timeline::{convert_raw_message_like, decrypted, TimelineEvent};
 use futures_util::future::join_all;
 use matrix_sdk::{
     config::RequestConfig,
@@ -7,7 +7,6 @@ use matrix_sdk::{
         api::{client::relations::get_relating_events_with_rel_type, Direction},
         events::{
             relation::RelationType,
-            room::encrypted::OriginalSyncRoomEncryptedEvent,
             room::message::{MessageType, Relation, RoomMessageEventContent},
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
         },
@@ -239,20 +238,6 @@ where
         }
     };
     Ok((items, complete))
-}
-
-/// The event as its sender wrote it, when we hold the key; otherwise the
-/// encrypted event, which converts to an "unable to decrypt" row.
-async fn decrypted(room: &Room, event: Raw<AnySyncTimelineEvent>) -> Raw<AnySyncTimelineEvent> {
-    if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(
-        SyncMessageLikeEvent::Original(_),
-    ))) = event.deserialize()
-    {
-        if let Ok(ev) = room.decrypt_event(event.cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None).await {
-            return ev.raw().clone();
-        }
-    }
-    event
 }
 
 /// The thread as the panel shows it: the root (when it could be read), then its

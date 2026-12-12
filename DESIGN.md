@@ -1861,7 +1861,10 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
       then "and N more"; `src/ui/UserListCard.ts`)
 - [x] Message editing & redaction — an edit re-runs the outgoing formatter, so
       `m.new_content` keeps the HTML `formatted_body` and custom emoji survive
-      the edit instead of degrading to literal `:shortcode:` text
+      the edit instead of degrading to literal `:shortcode:` text. The edit
+      history dialog fetches the `m.replace` relations and decrypts each one,
+      as the thread panel does; only a revision whose key we lack shows as
+      "unable to decrypt"
 - [x] Read receipts (public m.read + private m.read.private) — displayed Element-style as shifting, overlapping avatars at the bottom-right of each other user's last-read message (seeded on room open via `get_room_receipts`, updated live). Settings toggles: "send my read receipts" (private-only when off) and "show others' read receipts".
       Placement (`src/ui/receipt_placement.ts`) goes by timeline order wherever
       it can. Local echoes carry the client clock and federated events can
