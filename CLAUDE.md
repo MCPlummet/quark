@@ -99,7 +99,7 @@ Quark is a **Tauri v2 Matrix client** (desktop, plus experimental iOS/Android bu
 ```
 Frontend (TypeScript/Vanilla DOM)
     ↕  Tauri IPC (invoke/event)
-Rust backend (matrix-sdk 0.9)
+Rust backend (matrix-sdk 0.20)
 ```
 
 **Why no React/Vue**: DOM-based components keep the terminal feel without framework overhead. UI components are plain TS classes that manipulate the DOM directly.

@@ -73,7 +73,16 @@ pub async fn build_client(
         .parse::<url::Url>()
         .map_err(|e| format!("Invalid homeserver URL: {e}"))?;
 
-    let client = Client::builder()
+    {
+        let dir = data_dir.clone();
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || discard_event_cache_the_upgrade_empties(&dir)).await
+        {
+            warn!("Could not check the event cache's version: {e}");
+        }
+    }
+
+    let client = client_builder()
         .homeserver_url(homeserver)
         .sqlite_store(&data_dir, Some(store_key))
         .build()
@@ -81,6 +90,137 @@ pub async fn build_client(
         .map_err(|e| format!("Failed to build Matrix client: {e}"))?;
 
     Ok(client)
+}
+
+/// The file matrix-sdk-sqlite keeps the event cache in, inside the data directory.
+const EVENT_CACHE_DB: &str = "matrix-sdk-event-cache.sqlite3";
+
+/// The first event cache version matrix-sdk 0.20 opens without passing through
+/// matrix-sdk 0.9's `events` table, which its migration to version 6 drops.
+const FIRST_EVENT_CACHE_VERSION_KEPT: u8 = 6;
+
+/// Delete an event cache that still has matrix-sdk 0.9's `events` table, before
+/// matrix-sdk opens it.
+///
+/// 0.9 could store an event twice in a room, and 0.20's migration to version 5
+/// puts a unique index over `(event_id, room_id)`. On a store holding such a
+/// pair that migration fails on every launch. The SDK opens all four stores
+/// together, so the failure also stops the state and crypto stores and the
+/// session can't be restored. Deleting the file loses nothing the upgrade keeps:
+/// migration 6 drops the events, gaps and chunks, 10 drops the media table
+/// (most of a 0.9 cache's size), and 11 empties whatever is left. The cache's
+/// own cipher goes with it, and the SDK makes a new one.
+///
+/// Anything that can't be read as an event cache older than version 6 is left
+/// for the SDK to open or report.
+fn discard_event_cache_the_upgrade_empties(data_dir: &std::path::Path) {
+    let db = data_dir.join(EVENT_CACHE_DB);
+    if !db.is_file() {
+        return;
+    }
+    let version = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.query_row("SELECT value FROM kv WHERE key = 'version'", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+    });
+    let version = match version.as_deref() {
+        Ok([v]) => *v,
+        _ => return,
+    };
+    if version == 0 || version >= FIRST_EVENT_CACHE_VERSION_KEPT {
+        return;
+    }
+
+    info!("Discarding the event cache at version {version}: the matrix-sdk 0.20 upgrade empties it");
+    // The database last: a WAL left behind by a deleted database could be
+    // replayed into the new one the SDK creates in its place.
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let path = data_dir.join(format!("{EVENT_CACHE_DB}{suffix}"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!("Could not delete {}: {e}", path.display());
+                return;
+            }
+        }
+    }
+}
+
+/// `Client::builder()` with the settings every Quark client shares, whatever
+/// its store or homeserver. Every `Client` the app builds starts here: the
+/// app's own and the push wake's (`push_wake::background_client`) both through
+/// [`build_client`], and the test harness (`test_support`) directly, so tests
+/// run against the same configuration the app does.
+pub(crate) fn client_builder() -> matrix_sdk::ClientBuilder {
+    // Room-history sharing on invite (MSC4268) is on by default since
+    // matrix-sdk 0.20, and kept off here, as 0.9 had it. With it on,
+    // `Room::invite_user_by_id` first downloads the room's keys from backup,
+    // uploads them as an encrypted bundle and sends that to each of the
+    // invitee's devices, and a failure at any step cancels the invite; joining
+    // after an invite would also accept a bundle from the inviter.
+    //
+    // A synced message that won't decrypt has its room key fetched from the
+    // server-side key backup, once this device holds the backup key (sent to
+    // it by another of the user's sessions after verification). The SDK's
+    // default downloads nothing. This covers `/sync` only: history Quark loads
+    // through `room.messages()` never reaches the SDK's handler for it.
+    let encryption = matrix_sdk::encryption::EncryptionSettings {
+        backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::AfterDecryptionFailure,
+        ..Default::default()
+    };
+    let builder = Client::builder()
+        .with_enable_share_history_on_invite(false)
+        .with_encryption_settings(encryption);
+    #[cfg(target_os = "android")]
+    let builder = with_bundled_roots(builder);
+    builder
+}
+
+/// Trust Mozilla's root store, compiled into the binary, instead of the OS's.
+///
+/// Android only (compiled on the host for its tests). matrix-sdk 0.20's reqwest
+/// 0.13 verifies certificates through rustls-platform-verifier, which on Android
+/// asks the system's `X509TrustManager` over JNI. That needs
+/// `rustls_platform_verifier::android::init_*` to have run, and the
+/// `rustls-platform-verifier-android` AAR's Kotlin classes on the classpath;
+/// Quark has neither, so the verifier's first handshake panics ("Expect
+/// rustls-platform-verifier to be initialized"). Disabling the built-in roots
+/// puts reqwest on its `tls_certs_only` path, a plain webpki verifier over
+/// exactly the certificates given here, which never touches the platform
+/// verifier. These are the roots matrix-sdk 0.9's reqwest 0.12 (`rustls-tls`,
+/// i.e. webpki-roots) trusted on Android, so its behaviour carries over.
+///
+/// The certificates alone, with the built-ins left on, don't work: reqwest 0.13
+/// then hands them to the platform verifier as extra roots, which it can't do
+/// on Android, and the client fails to build ("rustls-platform-verifier could
+/// not load extra certs").
+#[cfg(any(target_os = "android", test))]
+fn with_bundled_roots(builder: matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder {
+    builder
+        .disable_built_in_root_certificates()
+        .add_root_certificates(bundled_root_certificates())
+}
+
+/// The Mozilla root store (`webpki-root-certs`) as reqwest certificates.
+#[cfg(any(target_os = "android", test))]
+fn bundled_root_certificates() -> Vec<matrix_sdk::reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| match matrix_sdk::reqwest::Certificate::from_der(der) {
+            Ok(cert) => Some(cert),
+            // Unreachable with reqwest's rustls backend, which only copies the
+            // bytes here; a skipped root is still better than no client.
+            Err(e) => {
+                warn!("Skipping a bundled root certificate: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Human-readable device name reported to the homeserver at login, so this
@@ -160,16 +300,74 @@ pub async fn login_with_password(
     Ok(session)
 }
 
+/// Why a stored session could not be restored onto a client built over its
+/// store. The split decides whether the caller may throw the stored data away,
+/// which loses this device's Megolm and cross-signing keys for good, so only
+/// [`RestoreError::Unusable`] permits it.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// No retry will ever restore this session over this store: the stored
+    /// user ID doesn't parse, or the crypto store belongs to another account.
+    Unusable(String),
+    /// Anything else: store I/O, a lock, a value that failed to load. The
+    /// stored data may well be fine, so it must be left alone.
+    Failed(String),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unusable(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Sort a failed `Client::restore_session` into [`RestoreError`].
+///
+/// Restoring reads the state store (rooms, sync token, ignore list) and then
+/// builds the `OlmMachine` over the crypto store (matrix-sdk-base
+/// `BaseClient::activate` → `regenerate_olm`). Every failure in there is an
+/// error reading data that is present, except one: `OlmMachine::from_builder`
+/// (matrix-sdk-crypto `machine/mod.rs`) refuses a store whose Olm account has a
+/// different user or device ID with `CryptoStoreError::MismatchedAccount`. The
+/// SDK has no way to open such a store for this session, and the session has no
+/// other store, so that alone is `Unusable`. It reaches us as
+/// `Error::OlmError(OlmError::Store(..))`, because `regenerate_olm` wraps it
+/// with `OlmError::from` and matrix-sdk boxes the base error's `OlmError`
+/// variant as is; the bare `CryptoStoreError` arm covers the same error taking
+/// the other route.
+fn classify_restore_error(e: matrix_sdk::Error) -> RestoreError {
+    use matrix_sdk::encryption::{CryptoStoreError, OlmError};
+
+    let mismatched = match &e {
+        matrix_sdk::Error::OlmError(olm) => {
+            matches!(**olm, OlmError::Store(CryptoStoreError::MismatchedAccount { .. }))
+        }
+        matrix_sdk::Error::CryptoStoreError(store) => {
+            matches!(**store, CryptoStoreError::MismatchedAccount { .. })
+        }
+        _ => false,
+    };
+    let message = format!("Failed to restore session: {e}");
+    if mismatched {
+        RestoreError::Unusable(message)
+    } else {
+        RestoreError::Failed(message)
+    }
+}
+
 /// Restore a previous session from saved credentials.
 pub async fn restore_session_from_info(
     client: &Client,
     session: &SessionInfo,
-) -> Result<(), String> {
-    use matrix_sdk::matrix_auth::MatrixSession;
+) -> Result<(), RestoreError> {
+    use matrix_sdk::authentication::matrix::MatrixSession;
     use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, UserId};
 
+    // ruma's client-side user ID check accepts historical IDs, so one that
+    // fails it was never a user ID a homeserver handed us.
     let user_id: OwnedUserId = UserId::parse(&session.user_id)
-        .map_err(|e| format!("Invalid user_id: {e}"))?;
+        .map_err(|e| RestoreError::Unusable(format!("Invalid user_id: {e}")))?;
     let device_id: OwnedDeviceId = session.device_id.as_str().into();
 
     let matrix_session = MatrixSession {
@@ -177,7 +375,7 @@ pub async fn restore_session_from_info(
             user_id,
             device_id,
         },
-        tokens: matrix_sdk::matrix_auth::MatrixSessionTokens {
+        tokens: matrix_sdk::SessionTokens {
             access_token: session.access_token.clone(),
             refresh_token: None,
         },
@@ -186,7 +384,7 @@ pub async fn restore_session_from_info(
     client
         .restore_session(matrix_session)
         .await
-        .map_err(|e| format!("Failed to restore session: {e}"))?;
+        .map_err(classify_restore_error)?;
 
     info!(user_id = %session.user_id, "Session restored successfully");
     Ok(())
@@ -238,7 +436,8 @@ pub async fn set_display_name(client: &Client, name: String) -> Result<(), Strin
 }
 
 /// Upload a new avatar image and set it as the account avatar. Returns the
-/// mxc:// URI (`Account::upload_avatar` performs both steps in matrix-sdk 0.9).
+/// mxc:// URI (`Account::upload_avatar` performs both steps: `Media::upload`,
+/// then `set_avatar_url`).
 pub async fn set_avatar(
     client: &Client,
     data_base64: &str,
@@ -269,7 +468,7 @@ const MAX_BACKOFF_SECS: u64 = 120;
 /// happened.
 pub async fn stored_sync_token(client: &Client) -> Option<String> {
     client
-        .store()
+        .state_store()
         .get_kv_data(matrix_sdk_base::StateStoreDataKey::SyncToken)
         .await
         .ok()
@@ -473,14 +672,12 @@ fn spawn_sync_loop(
         }
     }
 
-    // Enable the global event cache + persistent storage so message search can
-    // read locally-cached events offline (and they survive restarts). Both are
-    // idempotent and cheap; log on error but never block sync startup.
-    if let Err(e) = client.event_cache().subscribe() {
-        warn!("Failed to subscribe event cache: {e}");
-    }
-    if let Err(e) = client.event_cache().enable_storage() {
-        warn!("Failed to enable event cache storage: {e}");
+    // Message search reads locally cached events offline, so it needs the
+    // event cache. The matrix-sdk 0.20 builder enables it by default
+    // (`ClientBuilder::with_event_cache`) and persists it in the SQLite store,
+    // so there is nothing to switch on here. Warn if a build ever turns it off.
+    if client.event_cache().is_none() {
+        warn!("Event cache is disabled; offline message search will find nothing");
     }
 
     // Held from here until the new handle is stored: see `only_if_running`.
@@ -594,6 +791,95 @@ fn spawn_sync_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_0_9_event_cache_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        test_fixtures::write_0_9_event_cache(dir.path(), false);
+
+        discard_event_cache_the_upgrade_empties(dir.path());
+
+        assert!(!dir.path().join(EVENT_CACHE_DB).exists());
+    }
+
+    #[test]
+    fn an_event_cache_that_cant_be_read_is_left_for_the_sdk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(EVENT_CACHE_DB);
+        std::fs::write(&db, b"not a database").unwrap();
+
+        discard_event_cache_the_upgrade_empties(dir.path());
+
+        assert!(db.exists());
+    }
+
+    #[test]
+    fn the_bundled_roots_are_the_whole_mozilla_store() {
+        let roots = bundled_root_certificates();
+        assert!(!roots.is_empty(), "Android would trust no server at all");
+        assert_eq!(roots.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    }
+
+    #[tokio::test]
+    async fn a_synced_message_that_wont_decrypt_asks_the_key_backup_for_its_key() {
+        use crate::matrix::test_support::{own_join, TestHomeserver};
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let hs = TestHomeserver::new().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/room_keys/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "version": "1" })))
+            .mount(&hs.server)
+            .await;
+        hs.client.encryption().backups().create().await.expect("create a key backup");
+
+        // A message whose room key this device never received.
+        let undecryptable = json!({
+            "type": "m.room.encrypted",
+            "event_id": "$undecryptable",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "AwgAEhAQ",
+                "sender_key": "SENDERKEYSENDERKEYSENDERKEYSENDERKEYSENDER",
+                "device_id": "OTHERDEVICE",
+                "session_id": "the-missing-session",
+            },
+        });
+        hs.sync(json!({
+            "next_batch": "backup-download-1",
+            "rooms": { "join": { "!backup-download:example.org": {
+                "state": { "events": [own_join()] },
+                "timeline": { "events": [undecryptable] },
+            } } },
+        }))
+        .await;
+
+        // The download is queued and runs after a short delay.
+        for _ in 0..100 {
+            if hs.requests_to("/room_keys/keys/").await > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the key backup was never asked for the missing room key");
+    }
+
+    #[tokio::test]
+    async fn a_client_builds_trusting_only_the_bundled_roots() {
+        // `build()` is where reqwest turns the roots into a rustls store, and a
+        // root rustls can't parse fails the whole client. That code is the same
+        // on every target, so this catches on the host what would otherwise
+        // first surface as Android failing to log in.
+        let client = with_bundled_roots(client_builder())
+            .homeserver_url("https://matrix.example.org")
+            .build()
+            .await;
+        assert!(client.is_ok(), "{:?}", client.err());
+    }
+
     #[tokio::test]
     async fn a_replacement_syncer_waits_for_the_aborted_one_to_be_dropped() {
         // #52 and the duplicate-loop guard both rest on this: `abort` only asks,
@@ -662,5 +948,57 @@ mod tests {
         cursor.observe(Some("s_2".to_owned()));
         cursor.observe(None);
         assert_eq!(cursor.token(), Some("s_2"));
+    }
+}
+
+/// Stores as older SDK versions left them on disk, for tests of the upgrade.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use std::path::Path;
+
+    /// matrix-sdk-sqlite 0.9's event cache schema, version 3: its migrations
+    /// 001–003, unchanged.
+    const EVENT_CACHE_0_9: &str = r#"
+        CREATE TABLE "kv" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL);
+        CREATE TABLE "media" (
+            "uri" BLOB NOT NULL, "format" BLOB NOT NULL, "data" BLOB NOT NULL,
+            "last_access" INTEGER NOT NULL, PRIMARY KEY ("uri", "format")
+        );
+        CREATE TABLE "lease_locks" (
+            "key" TEXT PRIMARY KEY NOT NULL, "holder" TEXT NOT NULL, "expiration" REAL NOT NULL
+        );
+        CREATE TABLE "linked_chunks" (
+            "id" INTEGER, "room_id" BLOB NOT NULL, "previous" INTEGER, "next" INTEGER,
+            "type" TEXT CHECK("type" IN ('E', 'G')) NOT NULL
+        );
+        CREATE UNIQUE INDEX "linked_chunks_id_and_room_id" ON linked_chunks (id, room_id);
+        CREATE TABLE "gaps" (
+            "chunk_id" INTEGER NOT NULL, "room_id" BLOB NOT NULL, "prev_token" BLOB NOT NULL,
+            FOREIGN KEY(chunk_id, room_id) REFERENCES linked_chunks(id, room_id) ON DELETE CASCADE
+        );
+        CREATE TABLE "events" (
+            "chunk_id" INTEGER NOT NULL, "room_id" BLOB NOT NULL, "event_id" TEXT,
+            "content" BLOB NOT NULL, "position" INTEGER NOT NULL,
+            FOREIGN KEY(chunk_id, room_id) REFERENCES linked_chunks(id, room_id) ON DELETE CASCADE
+        );
+        INSERT INTO kv VALUES ('version', x'03');
+        INSERT INTO linked_chunks VALUES (0, x'01', NULL, NULL, 'E');
+        INSERT INTO events VALUES (0, x'01', '$event', x'00', 0);
+        INSERT INTO media VALUES (x'01', x'01', x'00', 0);
+    "#;
+
+    /// Replace the event cache in `dir` with one matrix-sdk 0.9 could have
+    /// left, holding one cached event and one cached media file. `duplicate`
+    /// stores the event a second time, at the next position of the same chunk,
+    /// as 0.9 could.
+    pub(crate) fn write_0_9_event_cache(dir: &Path, duplicate: bool) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("matrix-sdk-event-cache.sqlite3{suffix}")));
+        }
+        let db = rusqlite::Connection::open(dir.join("matrix-sdk-event-cache.sqlite3")).unwrap();
+        db.execute_batch(EVENT_CACHE_0_9).unwrap();
+        if duplicate {
+            db.execute("INSERT INTO events VALUES (0, x'01', '$event', x'00', 1)", []).unwrap();
+        }
     }
 }

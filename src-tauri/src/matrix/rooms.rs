@@ -1,4 +1,5 @@
 use matrix_sdk::{
+    deserialized_responses::SyncOrStrippedState,
     notification_settings::RoomNotificationMode,
     room::RoomMemberRole,
     ruma::{
@@ -77,8 +78,8 @@ impl From<matrix_sdk::sync::UnreadNotificationsCount> for RoomUnread {
 /// Live record of each room's most-recent message timestamp (ms since epoch),
 /// fed by the sync event handlers in `events.rs`. `get_rooms` reads from here
 /// instead of probing `/messages` per room — `Room::messages()` is always a
-/// network round-trip in matrix-sdk 0.9, so the old per-room probe made every
-/// room-list refresh cost N HTTP calls.
+/// network round-trip (it sends `/messages` and never reads the event cache),
+/// so the old per-room probe made every room-list refresh cost N HTTP calls.
 ///
 /// Persisted as JSON (timestamps only — message content never touches disk,
 /// for the same at-rest reasons the search index is SQLCipher-encrypted).
@@ -228,7 +229,8 @@ pub fn snippet(body: &str, max_chars: usize) -> String {
 /// display-name changes fan out an m.room.member event to every shared room)
 /// outrank real conversations. The server-side type filter keeps noise from
 /// eating the small page; `convert_raw_message_like` re-checks client-side.
-/// Always a network round-trip in matrix-sdk 0.9 — callers cache the result.
+/// Always a network round-trip (`Room::messages` never reads the event cache)
+/// — callers cache the result.
 async fn probe_last_message(room: &matrix_sdk::Room) -> Option<LastEventInfo> {
     let mut opts = matrix_sdk::room::MessagesOptions::backward();
     opts.limit = matrix_sdk::ruma::UInt::from(8u32);
@@ -306,7 +308,7 @@ pub async fn get_home_data(
         tasks.spawn(async move {
             let _permit = permit;
             let room_id = room.room_id().to_string();
-            let name = room.compute_display_name().await.ok().map(|n| n.to_string());
+            let name = room.display_name().await.ok().map(|n| n.to_string());
             let dm_user_id = room
                 .direct_targets()
                 .into_iter()
@@ -413,7 +415,7 @@ pub async fn get_rooms(client: &Client, recency: &RecencyState) -> Result<Vec<Ro
     // Mute state is read from the account's push ruleset, and doing so costs no
     // network — checked deliberately, since this function is the room-list
     // refresh path that the `RecencyState` comment above exists to keep cheap.
-    // In matrix-sdk 0.9 `Client::notification_settings()` resolves the ruleset
+    // In matrix-sdk 0.20 `Client::notification_settings()` resolves the ruleset
     // via `Account::push_rules()`, which reads
     // `store().get_account_data_event_static::<PushRulesEventContent>()` — the
     // local state store, kept current by sync (the HTTP variant is the
@@ -442,11 +444,11 @@ pub async fn get_rooms(client: &Client, recency: &RecencyState) -> Result<Vec<Ro
                     .get_user_defined_room_notification_mode(room.room_id())
                     .await,
             );
-            let name = room.compute_display_name().await.ok().map(|n| n.to_string());
+            let name = room.display_name().await.ok().map(|n| n.to_string());
             let topic = room.topic();
             let avatar_url = room.avatar_url().map(|url| url.to_string());
             let is_direct = room.is_direct().await.unwrap_or(false);
-            let is_encrypted = room.is_encrypted().await.unwrap_or(false);
+            let is_encrypted = room.latest_encryption_state().await.map(|s| s.is_encrypted()).unwrap_or(false);
             let member_count = room.joined_members_count();
             let tags = crate::matrix::room_views::tag_names(room.tags().await.ok().flatten());
 
@@ -620,7 +622,7 @@ pub async fn get_room_members(client: &Client, room_id: &str) -> Result<Vec<Room
         .iter()
         .map(|m| {
             let power_level = match m.suggested_role_for_power_level() {
-                RoomMemberRole::Administrator => "admin",
+                RoomMemberRole::Creator | RoomMemberRole::Administrator => "admin",
                 RoomMemberRole::Moderator => "mod",
                 RoomMemberRole::User => "member",
             };
@@ -653,14 +655,14 @@ pub async fn set_typing(client: &Client, room_id: &str, typing: bool) -> Result<
     if room.state() != RoomState::Joined {
         return Err(format!("Not joined to room {room_id}"));
     }
-    let typing = if typing { Typing::Yes(TYPING_TIMEOUT) } else { Typing::No };
+    let typing = if typing { Typing::Yes(create_typing_event::v3::TypingInfo::new(TYPING_TIMEOUT)) } else { Typing::No };
     let request = create_typing_event::v3::Request::new(
         room.own_user_id().to_owned(),
         room_id,
         typing,
     );
     client
-        .send(request, None)
+        .send(request)
         .await
         .map_err(|e| format!("Failed to send typing notice: {e}"))?;
     Ok(())
@@ -687,7 +689,7 @@ pub async fn mark_room_read(client: &Client, room_id: &str, send_public: bool) -
         .map_err(|e| format!("Failed to fetch messages for read receipt: {e}"))?;
 
     if let Some(event) = messages.chunk.first() {
-        let event_id = event.kind.event_id().ok_or("Latest event has no ID")?;
+        let event_id = event.event_id().ok_or("Latest event has no ID")?;
         // Send public read receipt (visible to other users) unless the privacy
         // setting opts out.
         if send_public {
@@ -743,7 +745,7 @@ pub async fn get_room_receipts(client: &Client, room_id: &str) -> Result<Vec<Rea
 
     // Cheap local-store member enumeration (no network round-trip).
     let mut user_ids = client
-        .store()
+        .state_store()
         .get_user_ids(room.room_id(), RoomMemberships::JOIN)
         .await
         .map_err(|e| format!("Failed to load room members: {e}"))?;
@@ -761,12 +763,12 @@ pub async fn get_room_receipts(client: &Client, room_id: &str) -> Result<Vec<Rea
         tasks.spawn(async move {
             let _permit = permit;
             let unthreaded = room
-                .load_user_receipt(EventReceiptType::Read, ReceiptThread::Unthreaded, &uid)
+                .load_user_receipt(EventReceiptType::Read, &ReceiptThread::Unthreaded, &uid)
                 .await
                 .ok()
                 .flatten();
             let main = room
-                .load_user_receipt(EventReceiptType::Read, ReceiptThread::Main, &uid)
+                .load_user_receipt(EventReceiptType::Read, &ReceiptThread::Main, &uid)
                 .await
                 .ok()
                 .flatten();
@@ -1053,7 +1055,11 @@ pub async fn set_room_nickname(
     // Start from the current join event so the per-room avatar survives.
     let mut content = current
         .as_ref()
-        .and_then(|m| m.event().original_content().cloned())
+        .and_then(|m| match m.event().as_ref() {
+            // A joined room's own membership always comes from sync, not stripped state.
+            SyncOrStrippedState::Sync(e) => e.as_original().map(|e| e.content.clone()),
+            SyncOrStrippedState::Stripped(_) => None,
+        })
         .filter(|c| c.membership == MembershipState::Join)
         .unwrap_or_else(|| RoomMemberEventContent::new(MembershipState::Join));
     content.displayname = nickname;
@@ -2048,5 +2054,90 @@ mod tests {
         // case the old room-list scan missed.
         let picked = pick_best_dm(vec![(1, 0, "!invite:x".to_string())]);
         assert_eq!(picked.as_deref(), Some("!invite:x"));
+    }
+
+    /// An invite sends the invite and nothing else. matrix-sdk 0.20 would, by
+    /// default, first share the room's history with the invitee (MSC4268):
+    /// download its keys from backup, upload them as a bundle and send that to
+    /// every one of the invitee's devices, cancelling the invite if any of it
+    /// fails. `client_builder` turns that off, as 0.9 had it.
+    #[tokio::test]
+    async fn an_invite_shares_no_room_history() {
+        use crate::matrix::test_support::{joined_rooms, own_join, TestHomeserver};
+        use serde_json::json;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let hs = TestHomeserver::new().await;
+        // History sharing needs our own cross-signing identity, a room whose
+        // visibility allows it and a key to share; without all three the SDK
+        // skips it whatever the setting, and this test would prove nothing.
+        for (route, body) in [
+            ("/_matrix/client/v3/keys/upload", json!({ "one_time_key_counts": {} })),
+            ("/_matrix/client/v3/keys/device_signing/upload", json!({})),
+            ("/_matrix/client/v3/keys/signatures/upload", json!({ "failures": {} })),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&hs.server)
+                .await;
+        }
+        hs.client
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .expect("bootstrap cross-signing");
+        let me = hs.client.user_id().expect("logged in").to_owned();
+        assert!(
+            hs.client.encryption().get_user_identity(&me).await.expect("store").is_some(),
+            "own identity in the store"
+        );
+
+        // No history visibility event: the spec's default, `shared`, which is
+        // a room whose history the SDK would share.
+        let room = "!share-history:example.org";
+        hs.sync(joined_rooms(&[(room, vec![own_join()])])).await;
+
+        // And a room key to share: the SDK skips an empty bundle too.
+        {
+            use matrix_sdk::encryption::vodozemac::{
+                megolm::{GroupSession, InboundGroupSession, SessionConfig},
+                Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            };
+            let outbound = GroupSession::new(SessionConfig::version_1());
+            let mut inbound =
+                InboundGroupSession::new(&outbound.session_key(), SessionConfig::version_1());
+            let keys: Vec<matrix_sdk_base::crypto::olm::ExportedRoomKey> =
+                serde_json::from_value(json!([{
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "room_id": room,
+                    "sender_key": Curve25519PublicKey::from(&Curve25519SecretKey::new()).to_base64(),
+                    "session_id": outbound.session_id(),
+                    "session_key": inbound.export_at(0).expect("index 0").to_base64(),
+                    "sender_claimed_keys": { "ed25519": Ed25519SecretKey::new().public_key().to_base64() },
+                    "shared_history": true,
+                }]))
+                .expect("exported room key");
+            let export = matrix_sdk_base::crypto::encrypt_room_key_export(&keys, "pass", 1)
+                .expect("encrypt export");
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("keys.txt");
+            std::fs::write(&file, export).unwrap();
+            let imported = hs.client.encryption().import_room_keys(file, "pass").await.expect("import");
+            assert_eq!(imported.imported_count, 1);
+        }
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/invite$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&hs.server)
+            .await;
+
+        invite_user(&hs.client, room, "@friend:example.org").await.expect("invite");
+
+        assert_eq!(hs.requests_to("/invite").await, 1);
+        assert_eq!(hs.requests_to("/room_keys/").await, 0, "no key backup download");
+        assert_eq!(hs.requests_to("/media/").await, 0, "no bundle upload");
+        assert_eq!(hs.requests_to("/sendToDevice/").await, 0, "no bundle sent");
     }
 }

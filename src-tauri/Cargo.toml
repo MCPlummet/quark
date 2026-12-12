@@ -51,7 +51,7 @@ ammonia = "4"
 # resumed from a stored sync token or silently started over — a difference worth
 # an initial sync's traffic that is otherwise invisible. Cargo unifies this with
 # the copy matrix-sdk already depends on.
-matrix-sdk-base = "0.9"
+matrix-sdk-base = "0.20"
 # Direct JNI, for the push path only (push_jni.rs). Everything else reaches
 # Kotlin through Tauri's mobile-plugin bridge, but a push wakes a process with
 # no Tauri in it, so `PushSyncService` calls Rust itself over a hand-written
@@ -62,10 +62,16 @@ matrix-sdk-base = "0.9"
 jni = "0.21"
 
 # matrix-sdk and reqwest pick their TLS stack from features.
-# Desktop + iOS use native-tls (Security framework on Apple, OpenSSL on Linux);
-# Android can't cross-compile OpenSSL out of the box, so we use rustls there.
+# matrix-sdk 0.20 has a single TLS backend on every platform: rustls (aws-lc-rs),
+# through reqwest 0.13, verifying against the OS trust store via
+# rustls-platform-verifier — except on Android, where `matrix::client` swaps the
+# OS store for the bundled Mozilla roots below (see `with_bundled_roots`). Our
+# own direct reqwest (0.12: GIF search, UnifiedPush, link previews) still uses
+# native-tls on desktop and iOS (Security framework on Apple, OpenSSL on Linux)
+# and rustls with webpki-roots on Android, which can't cross-compile OpenSSL out
+# of the box.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-matrix-sdk = { version = "0.9", features = ["e2e-encryption", "bundled-sqlite"] }
+matrix-sdk = { version = "0.20", features = ["e2e-encryption", "bundled-sqlite"] }
 reqwest = { version = "0.12", features = ["json"] }
 # OS keyring: encrypts the SQLite store key + Matrix session at rest. Linux uses
 # the Secret Service (sync; crypto-rust avoids an OpenSSL build dep), macOS/iOS
@@ -75,14 +81,14 @@ reqwest = { version = "0.12", features = ["json"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 # Encrypted SQLite (SQLCipher) for the persistent message search index. Pinned
-# to the SAME rusqlite (0.32 → libsqlite3-sys 0.30) that matrix-sdk-sqlite uses,
+# to the SAME rusqlite (0.41 → libsqlite3-sys 0.39) that matrix-sdk-sqlite uses,
 # so Cargo unifies them into ONE libsqlite3-sys and merges features
 # (bundled + bundled-sqlcipher → SQLCipher) instead of linking two copies. The
 # index DB is page-encrypted at rest under the keyring store key; matrix-sdk's
 # own unkeyed stores keep working (SQLCipher is a drop-in superset of SQLite).
 # Android is excluded (SQLCipher's OpenSSL crypto doesn't cross-compile cleanly —
-# the same reason matrix-sdk uses rustls there); the index is desktop/iOS-only.
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+# the same reason our own reqwest uses rustls there); the index is desktop/iOS-only.
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher"] }
 
 # Native save dialogs. On Linux the `xdg-portal` backend talks to the XDG
 # desktop portal over D-Bus (no GTK/GSettings — avoids the "No GSettings schemas
@@ -112,13 +118,16 @@ tauri-plugin-single-instance = "2"
 # target_os); the command returns nothing on other platforms.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# The handlers tauri-plugin-shell's `open` uses, started by `desktop_open`
+# without Quark's LD_LIBRARY_PATH. Same major as the plugin's copy.
+open = "5"
 # The inspector switch (src/devtools.rs): the same webkit2gtk wry builds on.
 webkit2gtk = "2.0"
 wl-clipboard-rs = "0.9"
 x11-clipboard = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # Direct Keychain writes with an explicit accessibility class (`ios_keychain.rs`):
 # the `keyring` crate can't set one. Both are already in the tree via keyring.
@@ -127,8 +136,17 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
-matrix-sdk = { version = "0.9", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-tls"] }
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
+# Plain SQLite, for reading an event cache's schema version before the SDK opens
+# it (`matrix::client::discard_event_cache_the_upgrade_empties`). The same
+# rusqlite as matrix-sdk-sqlite's, so Cargo unifies them into its bundled
+# libsqlite3-sys; no SQLCipher here, for the reason given above.
+rusqlite = "0.41"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Mozilla's root store as DER certificates, which matrix-sdk's HTTP client
+# trusts on Android in place of rustls-platform-verifier (`matrix::client::
+# with_bundled_roots`). Already in the lock as a rustls-platform-verifier dep.
+webpki-root-certs = "1"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -144,6 +162,8 @@ path = "src/main.rs"
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
+# The Android root store is built and tested on the host too (see above).
+webpki-root-certs = "1"
 
 [features]
 default = ["custom-protocol"]

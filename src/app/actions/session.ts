@@ -157,13 +157,21 @@ async function lockedStorageMessage(): Promise<string> {
     "session.";
 }
 
+/** Shown when the session was found but its local store wouldn't open. It has
+ *  to say that signing in replaces the store: login wipes local state first. */
+const STORE_UNAVAILABLE_MESSAGE =
+  "Quark couldn't open the data it keeps on this device, so your session " +
+  "wasn't resumed. Nothing was deleted: restart Quark to try again. Signing in " +
+  "here instead replaces that data, including this device's encryption keys.";
+
 /**
  * Attempt to restore a previously saved session. `startSessionRestore` calls
  * this on startup before the login form shows, and again as a retry
  * (`isRetry`) while it answers `"locked"`.
  *
  * - `"restored"` — the main layout is showing and sync can start;
- * - `"login"` — nothing usable to restore; the login form stays up;
+ * - `"login"` — nothing restorable, or a store that wouldn't open; the login
+ *   form stays up;
  * - `"locked"` — secure storage couldn't be read. Nothing was touched, so a
  *   later attempt may still succeed.
  */
@@ -203,10 +211,22 @@ export async function attemptSessionRestore(
         getComponents().loginScreen.setStatus(await lockedStorageMessage(), "error");
       }
       return "locked";
+    case "StoreUnavailable":
+      // The session was read, but the local store it belongs to wouldn't open
+      // (a failed migration, a lock, an I/O error). Like `Unavailable`, do NOT
+      // clear anything: the store holds this device's encryption keys, and a
+      // restart may well open it. No automatic retry — nothing signals when a
+      // store becomes openable — and a manual login is the user's choice.
+      // Said on a retry too, unlike `Unavailable`: an iOS retry can get here
+      // after the startup attempt promised an automatic resume, and the status
+      // line can't be holding a failed manual login's error instead, because
+      // login wipes local state first and a retry after it finds no session.
+      getComponents().loginScreen.setStatus(STORE_UNAVAILABLE_MESSAGE, "error");
+      return "login";
     case "Invalid":
       // A stored session existed but is unusable (missing key, corrupt value,
-      // bad token). Drop it so the next launch starts from a clean login
-      // instead of looping.
+      // a crypto store that belongs to another account). Drop it so the next
+      // launch starts from a clean login instead of looping.
       try { await ipcClearStoredSession(); } catch { /* best effort */ }
       return "login";
   }

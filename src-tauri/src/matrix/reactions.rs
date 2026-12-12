@@ -52,7 +52,7 @@ pub async fn send_reaction(
         .await
         .map_err(|e| format!("Failed to send reaction: {e}"))?;
 
-    let reaction_event_id = response.event_id.to_string();
+    let reaction_event_id = response.response.event_id.to_string();
     info!(target = %event_id, reaction = %key, event = %reaction_event_id, "Reaction sent");
     Ok(reaction_event_id)
 }
