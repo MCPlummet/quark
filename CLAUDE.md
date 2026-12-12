@@ -37,6 +37,13 @@ Run a single test file: `pnpm test src/ui/Input.test.ts`
 
 Rust backend: `cargo build` / `cargo test` from `src-tauri/`.
 
+**Linux e2e container** (`scripts/e2e/`, Apple `container`): the real debug
+build on a virtual display behind `tauri-driver`, so an agent can drive and
+screenshot the full app (`quark-e2e.sh up` / `build` / `wd start`). See
+`scripts/e2e/README.md` and the run-app skill. The container keeps the checkout
+it was created with (`QUARK_E2E_SRC`); `up`/`sync`/`build` refuse another until
+`down`. The user signs in through noVNC, at the link `quark-e2e.sh status` prints.
+
 **Android** needs a second dev shell — the SDK is a ~2 GB unfree download the
 desktop shell has no use for:
 
@@ -92,7 +99,7 @@ Quark is a **Tauri v2 Matrix client** (desktop, plus experimental iOS/Android bu
 ```
 Frontend (TypeScript/Vanilla DOM)
     ↕  Tauri IPC (invoke/event)
-Rust backend (matrix-sdk 0.9)
+Rust backend (matrix-sdk 0.20)
 ```
 
 **Why no React/Vue**: DOM-based components keep the terminal feel without framework overhead. UI components are plain TS classes that manipulate the DOM directly.

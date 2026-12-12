@@ -14,9 +14,9 @@ export interface CacheStats {
 
 const _now = Date.now();
 const MOCK_ROOMS: RoomInfo[] = [
-  { room_id: "!general:matrix.org", name: "general", topic: "General discussion", avatar_url: null, unread_count: 3, notification_count: 1, is_direct: false, is_encrypted: true, member_count: 42, last_activity_ts: _now - 5 * 60_000, muted: false },
-  { room_id: "!dev:matrix.org", name: "dev", topic: "Development talk", avatar_url: null, unread_count: 0, notification_count: 0, is_direct: false, is_encrypted: true, member_count: 18, last_activity_ts: _now - 2 * 60 * 60_000, muted: false },
-  { room_id: "!random:matrix.org", name: "random", topic: "Off-topic banter", avatar_url: null, unread_count: 12, notification_count: 0, is_direct: false, is_encrypted: false, member_count: 35, last_activity_ts: _now - 30 * 60_000, muted: true },
+  { room_id: "!general:matrix.org", name: "general", topic: "General discussion", avatar_url: null, unread_count: 3, notification_count: 1, is_direct: false, is_encrypted: true, member_count: 42, last_activity_ts: _now - 5 * 60_000, muted: false, tags: ["m.favourite"] },
+  { room_id: "!dev:matrix.org", name: "dev", topic: "Development talk", avatar_url: null, unread_count: 0, notification_count: 0, is_direct: false, is_encrypted: true, member_count: 18, last_activity_ts: _now - 2 * 60 * 60_000, muted: false, tags: ["u.work"] },
+  { room_id: "!random:matrix.org", name: "random", topic: "Off-topic banter", avatar_url: null, unread_count: 12, notification_count: 0, is_direct: false, is_encrypted: false, member_count: 35, last_activity_ts: _now - 30 * 60_000, muted: true, tags: ["m.lowpriority"] },
   { room_id: "!dm-alice:matrix.org", name: "Alice", topic: null, avatar_url: null, unread_count: 1, notification_count: 0, is_direct: true, is_encrypted: true, member_count: 2, last_activity_ts: _now - 10 * 60_000, muted: false },
   { room_id: "!dm-bob:matrix.org", name: "Bob", topic: null, avatar_url: null, unread_count: 0, notification_count: 0, is_direct: true, is_encrypted: true, member_count: 2, last_activity_ts: _now - 3 * 60 * 60_000, muted: false },
 ];
@@ -59,9 +59,15 @@ function mockSpaceChildren(spaceId: string): SpaceChild[] {
 
 let msgCounter = 100;
 
+/** Mock `tel.quark.room_views` account data; null until something is saved. */
+let _mockRoomViews: unknown = null;
+
 /** Mock `[user_colors]` — kept across calls so a local override set from the
  *  profile popup survives the next `get_app_config`. */
 let _mockOwnColor: string | null = "#00aaff";
+/** `[debug]`, kept like the user colors so a saved toggle reads back. */
+let _mockDebug = { devtools: false };
+
 let _mockUserColors: { name: boolean; avatar: boolean; border: boolean; overrides: Record<string, string> } =
   { name: true, avatar: false, border: false, overrides: {} };
 
@@ -108,12 +114,17 @@ function mockSent(event: TimelineEvent): SentMessage {
   return { event_id: event.event_id, echo: event };
 }
 
-function mockEvent(sender: string, body: string, minutesAgo: number): TimelineEvent {
+function mockEvent(
+  sender: string,
+  body: string,
+  minutesAgo: number,
+  formattedBody: string | null = null,
+): TimelineEvent {
   return {
     event_id: `$evt${msgCounter++}`,
     sender,
     body,
-    formatted_body: null,
+    formatted_body: formattedBody,
     timestamp: Date.now() - minutesAgo * 60000,
     msg_type: "m.text",
     is_edit: false,
@@ -180,8 +191,8 @@ const MOCK_TIMELINE: TimelineEvent[] = [
   mockEvent("@alice:matrix.org", "hey everyone, check this out", 32),
   { ..._aliceThemeEvent,
     reactions: [
-      { key: "🎉", count: 4, own: false, senders: [], own_event_id: null },
-      { key: "🚀", count: 2, own: true, senders: ["@you:matrix.org"], own_event_id: "$mock-rxn1" },
+      { key: "🎉", count: 4, own: false, senders: ["@bob:matrix.org", "@carol:matrix.org", "@dave:matrix.org", "@alice:matrix.org"], own_event_id: null },
+      { key: "🚀", count: 2, own: true, senders: ["@bob:matrix.org", "@you:matrix.org"], own_event_id: "$mock-rxn1" },
     ] },
   mockEvent("@alice:matrix.org", "also shipping the notification system today", 30),
 
@@ -196,7 +207,7 @@ const MOCK_TIMELINE: TimelineEvent[] = [
   mockEvent("@alice:matrix.org", "already done — try :theme catppuccin-mocha", 18),
   { ...mockEvent("@alice:matrix.org", "eight built-in themes total now", 17),
     reactions: [
-      { key: "👍", count: 3, own: true, senders: ["@you:matrix.org"], own_event_id: "$mock-rxn2" },
+      { key: "👍", count: 3, own: true, senders: ["@bob:matrix.org", "@carol:matrix.org", "@you:matrix.org"], own_event_id: "$mock-rxn2" },
     ] },
 
   // Carol replies to her own question — tests same-sender reply bubble break
@@ -205,9 +216,52 @@ const MOCK_TIMELINE: TimelineEvent[] = [
 
   { ...mockEvent("@carol:matrix.org", "agreed, dd to redact is *chef's kiss*", 12),
     reactions: [
-      { key: "😄", count: 2, own: false, senders: [], own_event_id: null },
-      { key: "💯", count: 1, own: false, senders: [], own_event_id: null },
+      { key: "😄", count: 2, own: false, senders: ["@alice:matrix.org", "@dave:matrix.org"], own_event_id: null },
+      { key: "💯", count: 1, own: false, senders: ["@bob:matrix.org"], own_event_id: null },
     ] },
+
+  // Code blocks, so browser dev mode shows highlighting. Alice's is shaped the
+  // way Element sends one — `<p>` then `<pre>`, a newline between the blocks
+  // and before `</code>` — which is what the whitespace handling around <pre>
+  // in renderFormattedBody is for. Bob's is the shape Quark's composer sends.
+  mockEvent(
+    "@alice:matrix.org",
+    'pinning nixpkgs in the flake:\n\n```nix\ninputs = {\n    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n    # a comment\n  };\n```',
+    11,
+    '<p>pinning nixpkgs in the flake:</p>\n<pre><code class="language-nix">inputs = {\n    nixpkgs.url = &quot;github:NixOS/nixpkgs/nixos-unstable&quot;;\n    # a comment\n  };\n</code></pre>\n',
+  ),
+  mockEvent(
+    "@bob:matrix.org",
+    '```rust\n/// Strip everything but `language-*` from a code class.\nfn keep_language(class: &str) -> Option<&str> {\n    class.split_whitespace().find(|c| c.starts_with("language-"))\n}\n```',
+    10,
+    '<pre><code class="language-rust">/// Strip everything but `language-*` from a code class.\nfn keep_language(class: &amp;str) -&gt; Option&lt;&amp;str&gt; {\n    class.split_whitespace().find(|c| c.starts_with(&quot;language-&quot;))\n}</code></pre>',
+  ),
+  mockEvent(
+    "@carol:matrix.org",
+    '```diff\n-  --code-bg: rgba(255, 255, 255, 0.05);\n+  --code-bg: color-mix(in srgb, var(--fg) 6%, var(--bg));\n```',
+    9.5,
+    '<pre><code class="language-diff">-  --code-bg: rgba(255, 255, 255, 0.05);\n+  --code-bg: color-mix(in srgb, var(--fg) 6%, var(--bg));</code></pre>',
+  ),
+  // No language: rendered as a plain block, never auto-detected.
+  mockEvent(
+    "@dave:matrix.org",
+    "```\n$ pnpm dev\n  VITE ready in 312 ms\n  ➜  Local:   http://localhost:1450/\n```",
+    9,
+    "<pre><code>$ pnpm dev\n  VITE ready in 312 ms\n  ➜  Local:   http://localhost:1450/</code></pre>",
+  ),
+  // A language Quark ships no grammar for: plain block, class kept.
+  mockEvent(
+    "@alice:matrix.org",
+    '```zig\nconst std = @import("std");\n```',
+    8.8,
+    '<pre><code class="language-zig">const std = @import(&quot;std&quot;);</code></pre>',
+  ),
+  mockEvent(
+    "@bob:matrix.org",
+    "run `:theme catppuccin-latte` to check the light palette",
+    8.5,
+    "run <code>:theme catppuccin-latte</code> to check the light palette",
+  ),
 
   mockEvent("@dave:matrix.org", "just joined, this client looks amazing", 8),
   mockEvent("@alice:matrix.org", "welcome! try :help to see available commands", 5),
@@ -318,6 +372,27 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return null;
     case "get_rooms":
       return MOCK_ROOMS;
+    case "get_room_views":
+    case "fetch_room_views":
+      return _mockRoomViews;
+    case "set_room_views":
+      _mockRoomViews = structuredClone(args?.content ?? null);
+      return null;
+    case "set_room_tag": {
+      const room = MOCK_ROOMS.find((r) => r.room_id === args?.roomId);
+      if (!room) throw new Error("You are not in this room");
+      const tag = args?.tag as string;
+      const exclusive: Record<string, string> = { "m.favourite": "m.lowpriority", "m.lowpriority": "m.favourite" };
+      const tags = new Set(room.tags ?? []);
+      if (args?.on) {
+        tags.add(tag);
+        if (exclusive[tag]) tags.delete(exclusive[tag]);
+      } else {
+        tags.delete(tag);
+      }
+      room.tags = [...tags].sort();
+      return null;
+    }
     case "get_timeline":
       return { events: MOCK_TIMELINE, prev_batch: null };
     case "open_room_timeline":
@@ -389,18 +464,35 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         { user_id: "@dave:matrix.org", event_id: prev, ts: now - 60000 },
       ];
     }
+    // The formatted body is kept, as the backend keeps it: dropping it made a
+    // sent code block (or any markdown) render as its raw source once the room
+    // was reloaded from this timeline.
     case "send_message": {
       const body = args?.body as string ?? "";
-      const ev = mockEvent("@you:matrix.org", body, 0);
+      const ev = mockEvent("@you:matrix.org", body, 0, (args?.formattedBody as string | undefined) ?? null);
       if (args?.inReplyTo) ev.in_reply_to = args.inReplyTo as string;
       MOCK_TIMELINE.push(ev);
       return ev.event_id;
     }
     case "send_thread_reply": {
       const body = args?.body as string ?? "";
-      const ev = mockEvent("@you:matrix.org", body, 0);
+      const ev = mockEvent("@you:matrix.org", body, 0, (args?.formattedBody as string | undefined) ?? null);
       ev.thread_root = args?.threadRootEventId as string ?? null;
       ev.in_reply_to = (args?.replyToEventId as string | null) ?? null;
+      MOCK_TIMELINE.push(ev);
+      return ev.event_id;
+    }
+    case "edit_message": {
+      // Recorded as the m.replace event the backend would return alongside the
+      // original, so a reload folds it in through `_applyEdits` like a real one.
+      const ev = mockEvent(
+        "@you:matrix.org",
+        (args?.newBody as string) ?? "",
+        0,
+        (args?.newFormattedBody as string | undefined) ?? null,
+      );
+      ev.is_edit = true;
+      ev.relates_to_event_id = (args?.eventId as string) ?? null;
       MOCK_TIMELINE.push(ev);
       return ev.event_id;
     }
@@ -492,7 +584,6 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "mark_room_read":
     case "set_typing":
     case "send_reaction":
-    case "edit_message":
     case "redact_message":
     case "start_sync":
     case "invite_user":
@@ -860,6 +951,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         cache: { image_memory_mb: 150, timeline_rooms: 30 },
         updater: { channel: "stable", auto_check: true },
         user_colors: structuredClone(_mockUserColors),
+        debug: { ..._mockDebug },
       };
     case "request_user_colors": {
       // A few mock senders carry a color; everyone else has none. One is
@@ -925,11 +1017,19 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       // real backend only reports when the push rule genuinely didn't land.
       return { synced: true, warning: null };
     case "set_app_config": {
-      const cfg = args?.config as { user_colors?: typeof _mockUserColors } | undefined;
+      const cfg = args?.config as { user_colors?: typeof _mockUserColors; debug?: typeof _mockDebug } | undefined;
+      if (cfg?.debug) _mockDebug = { ...cfg.debug };
       // As in the backend, overrides are only set_user_color_override's.
       if (cfg?.user_colors) _mockUserColors = { ...structuredClone(cfg.user_colors), overrides: _mockUserColors.overrides };
       return null;
     }
+    // The browser has its own inspector; this stands in for a toggleable build.
+    case "get_devtools_support":
+      return "toggle";
+    case "open_devtools":
+      if (!_mockDebug.devtools) throw new Error("Developer tools are off. Turn them on in Settings → General → Debug.");
+      return null;
+
     case "set_notification_config":
     case "clear_media_cache":
     case "set_cache_size_limit":

@@ -55,6 +55,7 @@ import {
   openSpaceSettings,
   openDebugViewer,
   openDebugViewerForEvent,
+  openInspector,
 } from "./dialogs.js";
 import { setupCrossSigning } from "./crypto.js";
 import { startVerification } from "./verification.js";
@@ -63,6 +64,20 @@ import { openGifPicker } from "./gif.js";
 import { runUpdateCheck } from "../update_check.js";
 import { openInvites } from "./invites.js";
 import { openCreateRoom } from "./space_edit.js";
+import {
+  createTab,
+  currentTabId,
+  deleteTab,
+  groupTab,
+  hideTab,
+  openTabEditor,
+  pinRoomTab,
+  resetTab,
+  setTag,
+  sortTab,
+  withCurrentTab,
+} from "./views.js";
+import { FAVOURITE_TAG } from "../room_views.js";
 
 /**
  * Commands that accept a room ID as their first argument, and so can run with
@@ -77,6 +92,7 @@ const ROOM_ARG_COMMANDS = new Set([
   "convert-to-room",
   "mute-room",
   "unmute-room",
+  "pin-room-tab",
 ]);
 
 /**
@@ -190,6 +206,11 @@ export async function executeCommand(parsed: ParsedCommand): Promise<void> {
 
     case "upload-file": {
       showToast("Upload: not yet implemented", "info");
+      break;
+    }
+
+    case "open-devtools": {
+      await openInspector();
       break;
     }
 
@@ -438,6 +459,64 @@ export async function executeCommand(parsed: ParsedCommand): Promise<void> {
       } catch (err) {
         showError(`Failed to set topic: ${err instanceof Error ? err.message : String(err)}`);
       }
+      break;
+    }
+
+    case "favourite-room":
+    case "unfavourite-room": {
+      await setTag(roomId, FAVOURITE_TAG, entry.id === "favourite-room");
+      break;
+    }
+
+    case "tag-room":
+    case "untag-room": {
+      const typed = parsed.args.join(" ");
+      if (!typed.trim()) return usageError(entry);
+      await setTag(roomId, typed, entry.id === "tag-room");
+      break;
+    }
+
+    case "open-tabs": {
+      openTabEditor(currentTabId() ?? undefined);
+      break;
+    }
+
+    case "new-tab": {
+      createTab(parsed.args.join(" ") || undefined);
+      break;
+    }
+
+    case "pin-room-tab": {
+      await pinRoomTab(roomId);
+      break;
+    }
+
+    case "hide-tab": {
+      withCurrentTab(hideTab);
+      break;
+    }
+
+    case "sort-tab": {
+      const typed = parsed.args.join(" ");
+      if (!typed.trim()) return usageError(entry);
+      sortTab(typed);
+      break;
+    }
+
+    case "group-tab": {
+      const typed = parsed.args.join(" ");
+      if (!typed.trim()) return usageError(entry);
+      groupTab(typed);
+      break;
+    }
+
+    case "reset-tab": {
+      withCurrentTab(resetTab);
+      break;
+    }
+
+    case "delete-tab": {
+      withCurrentTab(deleteTab);
       break;
     }
 

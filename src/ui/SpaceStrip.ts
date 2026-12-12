@@ -1,10 +1,13 @@
 // Space selector strip — narrow vertical column of space icons
 
 import { isAnimatedUrl } from "../app/animated_urls.js";
-import { PSEUDO_SPACES, isPseudoSpace } from "../app/pseudo_spaces.js";
+import { isViewId, parseViews, stripOrder, type RoomView } from "../app/room_views.js";
 import { attachLongPress } from "../app/long_press.js";
 import { plusIcon } from "./icons.js";
 import { formatMentionCount, type SpaceBadge } from "../app/space_badges.js";
+
+/** What a press off every icon resolves to: not a space, not a tab. */
+const STRIP_BACKGROUND = ":strip";
 
 export interface SpaceItem {
   id: string;
@@ -17,6 +20,9 @@ export interface SpaceItem {
 export class SpaceStrip {
   private _el: HTMLElement;
   private _items: SpaceItem[] = [];
+  /** The visible room-list tabs, in strip order (`view_store.visibleViews`);
+   *  the built-ins until `setViews` says otherwise. */
+  private _views: RoomView[] = stripOrder(parseViews(null));
   /**
    * Resolved space avatars, keyed by space ID.
    *
@@ -32,11 +38,18 @@ export class SpaceStrip {
    * render path restores what has already been downloaded.
    */
   private _resolvedAvatars = new Map<string, string>();
+  /**
+   * Resolved avatars of the rooms shortcut tabs open, keyed by room ID (not
+   * tab ID), so re-pointing a tab at another room can't show the old picture.
+   */
+  private _roomAvatars = new Map<string, string>();
   /** Unread/mention state per space ID (#148); absent = nothing to show. */
   private _badges = new Map<string, SpaceBadge>();
   private _activeId: string | null = null;
   private _onSelect: ((id: string) => void) | null = null;
   private _onContextMenu: ((spaceId: string, x: number, y: number) => void) | null = null;
+  private _onViewContextMenu: ((viewId: string, x: number, y: number) => void) | null = null;
+  private _onStripContextMenu: ((x: number, y: number) => void) | null = null;
   private _onCreateSpace: (() => void) | null = null;
 
   constructor() {
@@ -45,17 +58,20 @@ export class SpaceStrip {
     this._el.setAttribute("role", "listbox");
     this._el.setAttribute("aria-label", "Spaces");
 
-    // Touch path to the space context menu (#99). Container-level, since items
-    // are rebuilt on every render. Pseudo-spaces (Home, DMs) have no menu, and
-    // carry no data-space-id-backed entry here for the same reason the
-    // right-click handler skips them.
+    // Touch path to the space, tab and strip context menus (#99).
+    // Container-level, since items are rebuilt on every render.
     attachLongPress(this._el, {
-      resolve: (target) => {
-        const item = target.closest<HTMLElement>(".space-strip__item");
-        const id = item?.dataset.spaceId;
-        return id && !isPseudoSpace(id) ? id : null;
-      },
-      onLongPress: (spaceId, x, y) => this._onContextMenu?.(spaceId, x, y),
+      resolve: (target) =>
+        target.closest<HTMLElement>(".space-strip__item")?.dataset.spaceId ?? STRIP_BACKGROUND,
+      onLongPress: (id, x, y) => this._openMenu(id, x, y),
+    });
+
+    // A right-click off every icon gets the strip's own menu rather than the
+    // webview's Back / Forward / Reload. Items open theirs and stop here.
+    this._el.addEventListener("contextmenu", (e) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      this._openMenu(STRIP_BACKGROUND, e.clientX, e.clientY);
     });
 
   }
@@ -75,6 +91,41 @@ export class SpaceStrip {
 
   onContextMenu(handler: (spaceId: string, x: number, y: number) => void): void {
     this._onContextMenu = handler;
+  }
+
+  /** Right-click (or long press) on a tab rather than a space. */
+  onViewContextMenu(handler: (viewId: string, x: number, y: number) => void): void {
+    this._onViewContextMenu = handler;
+  }
+
+  /** Right-click (or long press) on the strip's empty space, off every icon. */
+  onStripContextMenu(handler: (x: number, y: number) => void): void {
+    this._onStripContextMenu = handler;
+  }
+
+  /** Replace the tabs drawn above and below the spaces. */
+  setViews(views: RoomView[]): void {
+    this._views = views;
+    const used = new Set(views.map((v) => v.roomId));
+    for (const id of this._roomAvatars.keys()) {
+      if (!used.has(id)) this._roomAvatars.delete(id);
+    }
+    this._render();
+  }
+
+  /** Whether the avatar of a room a shortcut tab opens is already drawn. */
+  hasRoomAvatar(roomId: string): boolean {
+    return this._roomAvatars.has(roomId);
+  }
+
+  /** Draw a room's avatar on every shortcut tab that opens it and wants it. */
+  setRoomAvatar(roomId: string, dataUrl: string): void {
+    this._roomAvatars.set(roomId, dataUrl);
+    for (const v of this._views) {
+      if (v.roomId !== roomId || !v.avatar) continue;
+      const item = this._el.querySelector<HTMLElement>(`[data-space-id="${CSS.escape(v.id)}"]`);
+      if (item) this._setItemImage(item, dataUrl);
+    }
   }
 
   setSpaces(items: SpaceItem[]): void {
@@ -159,7 +210,11 @@ export class SpaceStrip {
     this._resolvedAvatars.set(spaceId, dataUrl);
 
     const item = this._el.querySelector<HTMLElement>(`[data-space-id="${CSS.escape(spaceId)}"]`);
-    if (!item) return;
+    if (item) this._setItemImage(item, dataUrl);
+  }
+
+  /** Put an image on an item, in place of its letter or an older image. */
+  private _setItemImage(item: HTMLElement, dataUrl: string): void {
     const existing = item.querySelector("img");
     if (existing) {
       existing.src = dataUrl;
@@ -202,11 +257,8 @@ export class SpaceStrip {
   private _render(): void {
     this._el.innerHTML = "";
 
-    const topPseudos = PSEUDO_SPACES.filter((p) => p.position === "top");
-    const bottomPseudos = PSEUDO_SPACES.filter((p) => p.position === "bottom");
-
-    for (const ps of topPseudos) {
-      this._el.appendChild(this._createItem({ id: ps.id, name: ps.label }, ps.icon));
+    for (const v of this._views.filter((v) => v.position === "top")) {
+      this._el.appendChild(this._createViewItem(v));
     }
 
     // The spaces, and the `+` that makes a new one, as one group between rules.
@@ -217,14 +269,22 @@ export class SpaceStrip {
     this._el.appendChild(this._createAddButton());
     this._el.appendChild(this._createDivider());
 
-    for (const ps of bottomPseudos) {
-      this._el.appendChild(this._createItem({ id: ps.id, name: ps.label }, ps.icon));
+    for (const v of this._views.filter((v) => v.position === "bottom")) {
+      this._el.appendChild(this._createViewItem(v));
     }
 
     // Profile, settings and search used to be stacked here, at the foot of the
     // strip; they are in the status line now (StatusBar.ts).
 
     this._updateActive();
+  }
+
+  /** A tab's item: its icon, or for a shortcut tab the room's avatar once known. */
+  private _createViewItem(v: RoomView): HTMLElement {
+    const avatarUrl = v.roomId && v.avatar ? this._roomAvatars.get(v.roomId) : undefined;
+    const el = this._createItem({ id: v.id, name: v.label, ...(avatarUrl ? { avatarUrl } : {}) }, v.icon);
+    if (v.roomId) el.classList.add("space-strip__item--room");
+    return el;
   }
 
   private _createItem(item: SpaceItem, overrideLabel?: string): HTMLElement {
@@ -249,12 +309,10 @@ export class SpaceStrip {
     this._applyBadge(el);
 
     el.addEventListener("click", () => this._selectId(item.id));
-    if (!isPseudoSpace(item.id)) {
-      el.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        this._onContextMenu?.(item.id, e.clientX, e.clientY);
-      });
-    }
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      this._openMenu(item.id, e.clientX, e.clientY);
+    });
     el.addEventListener("focus", () => {
       // Dispatch a focusspace event so keyboard.ts can update activePanel
       this._el.dispatchEvent(new CustomEvent("quark:space-focused", { bubbles: true }));
@@ -319,6 +377,12 @@ export class SpaceStrip {
     divider.className = "space-strip__divider";
     divider.setAttribute("role", "separator");
     return divider;
+  }
+
+  private _openMenu(id: string, x: number, y: number): void {
+    if (id === STRIP_BACKGROUND) this._onStripContextMenu?.(x, y);
+    else if (isViewId(id)) this._onViewContextMenu?.(id, x, y);
+    else this._onContextMenu?.(id, x, y);
   }
 
   private _selectId(id: string): void {

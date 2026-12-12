@@ -2,7 +2,7 @@ use matrix_sdk::{
     room::MessagesOptions,
     ruma::{
         events::{
-            relation::InReplyTo,
+            relation::Reply,
             room::{
                 message::{
                     FileInfo, FileMessageEventContent, FormattedBody, ImageMessageEventContent,
@@ -203,10 +203,16 @@ pub async fn get_timeline(
     Ok(TimelinePage { events, prev_batch })
 }
 
-/// Tier 2 — search the locally cached/persisted events for a room via the
-/// matrix-sdk event cache. No network round-trip: it reads whatever sync (and
-/// any cache-backed pagination) has already stored, decrypting in memory using
-/// the on-disk keys. Returns matches oldest-first.
+/// Tier 2 — search the locally cached events for a room via the matrix-sdk
+/// event cache, decrypting in memory using the on-disk keys. No network
+/// round-trip. Returns matches oldest-first.
+///
+/// It sees only what the event cache holds *in memory*, which since matrix-sdk
+/// 0.20 is not everything sync has stored: the cache loads a room lazily, the
+/// last chunk first (`load_last_chunk`), and shrinks back to it once its
+/// subscribers are gone, so older stored events are reached only by paginating.
+/// Unless the search index answers first, this tier therefore searches the
+/// room's most recent chunk (#189).
 pub async fn search_room_cache(
     client: &Client,
     room_id: &str,
@@ -231,10 +237,7 @@ pub async fn search_room_cache(
         .get_room(&room_id_parsed)
         .ok_or_else(|| format!("Room {} not found", room_id_parsed))?;
 
-    let (room_cache, _drop_handles) = room
-        .event_cache()
-        .await
-        .map_err(|e| format!("Event cache unavailable: {e}"))?;
+    let (room_cache, _drop_handles) = room_event_cache(&room).await?;
     let (events, _updates) = room_cache
         .subscribe()
         .await
@@ -298,10 +301,7 @@ pub async fn room_cache_diagnostics(
         .get_room(&room_id)
         .ok_or_else(|| format!("Room {} not found", room_id))?;
 
-    let (room_cache, _drop_handles) = room
-        .event_cache()
-        .await
-        .map_err(|e| format!("Event cache unavailable: {e}"))?;
+    let (room_cache, _drop_handles) = room_event_cache(&room).await?;
     let (events, _updates) = room_cache
         .subscribe()
         .await
@@ -401,10 +401,23 @@ fn index_msg_to_event(m: crate::search_index::IndexedMessage) -> TimelineEvent {
     }
 }
 
+/// The event cache's view of one room. The handles keep the cache's background
+/// tasks alive and must be held for as long as the view is used.
+pub(crate) async fn room_event_cache(
+    room: &matrix_sdk::Room,
+) -> Result<
+    (matrix_sdk::event_cache::RoomEventCache, std::sync::Arc<matrix_sdk::event_cache::EventCacheDropHandles>),
+    String,
+> {
+    let client = room.client();
+    let cache = client.event_cache().ok_or("Event cache is disabled")?;
+    cache.room(room.room_id()).await.map_err(|e| format!("Event cache unavailable: {e}"))
+}
+
 /// Tiers 3/4 — server-side streaming search, backed by the matrix-sdk event
 /// cache. First scans the events already cached for the room (no network),
-/// then drives `RoomPagination::run_backwards` to page older history. Crucially,
-/// `run_backwards` *persists* each (decrypted) batch into the SQLite-backed
+/// then drives `RoomPagination::run_backwards_once` to page older history. Crucially,
+/// back-pagination *persists* each (decrypted) batch into the SQLite-backed
 /// cache, so: tier-2 (`search_room_cache`) becomes meaningful, re-running the
 /// same search is fast and returns consistent results (no E2EE decryption
 /// race), and only one batch plus transient hits live in memory at a time.
@@ -423,9 +436,6 @@ pub async fn search_messages(
     cancel: &std::sync::atomic::AtomicBool,
     index: Option<&crate::search_index::SearchIndex>,
 ) -> Result<SearchSummary, String> {
-    use matrix_sdk::event_cache::{BackPaginationOutcome, TimelineHasBeenResetWhilePaginating};
-    use std::future::ready;
-    use std::ops::ControlFlow;
     use std::sync::atomic::Ordering;
     use tauri::Emitter;
 
@@ -524,17 +534,14 @@ pub async fn search_messages(
     let room = client
         .get_room(&room_id_parsed)
         .ok_or_else(|| format!("Room {} not found", room_id_parsed))?;
-    let (room_cache, _drop_handles) = room
-        .event_cache()
-        .await
-        .map_err(|e| format!("Event cache unavailable: {e}"))?;
+    let (room_cache, _drop_handles) = room_event_cache(&room).await?;
 
     let mut scanned: u64 = 0;
     let mut matched: u64 = 0;
     let mut reached_start = false;
     let mut canceled = cancel.load(Ordering::Relaxed);
 
-    // 1. Scan events already cached for this room (no network). run_backwards
+    // 1. Scan events already cached for this room (no network). Back-pagination
     //    below extends the chunk *older* than these, so there's no overlap.
     let (cached, _updates) = room_cache
         .subscribe()
@@ -559,7 +566,7 @@ pub async fn search_messages(
     );
 
     // NOTE: this fallback (room not yet fully indexed) intentionally does NOT
-    // short-circuit run_backwards on `pagination().hit_timeline_start()`. The
+    // short-circuit back-pagination on `pagination().hit_timeline_start()`. The
     // event cache's `subscribe()` above only returns events held *in memory* (a
     // window), so skipping pagination here would miss older on-disk events and
     // leave the index incomplete. We re-walk history — wasteful, but it builds a
@@ -568,50 +575,47 @@ pub async fn search_messages(
     // 2. Page older history through the cache (persisting as it goes), unless
     //    the cached range already satisfies the stop condition.
     if !search_should_break(scanned, cap, oldest, until_ts, reached_start, canceled) {
-        let outcome = room_cache
-            .pagination()
-            .run_backwards(
-                BATCH_SIZE,
-                |outcome: BackPaginationOutcome, _reset: TimelineHasBeenResetWhilePaginating| {
-                    if cancel.load(Ordering::Relaxed) {
-                        canceled = true;
-                        return ready(ControlFlow::Break(()));
-                    }
-                    let batch_oldest = scan_batch(
-                        outcome.events.into_iter().map(|e| e.raw().clone()),
-                        &q,
-                        until_ts,
-                        room_id,
-                        app_handle,
-                        index,
-                        &mut scanned,
-                        &mut matched,
-                    );
-                    oldest = min_opt(oldest, batch_oldest);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                canceled = true;
+                break;
+            }
+            // Recover silently: if the shared paginator was busy (or any
+            // pagination error), keep whatever we matched from the cache
+            // pre-scan and earlier batches rather than surfacing an error, and
+            // emit a final progress tick.
+            let outcome = match room_cache.pagination().run_backwards_once(BATCH_SIZE).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::warn!("search back-pagination stopped early: {e}");
                     let _ = app_handle.emit(
                         crate::events::EVENT_SEARCH_PROGRESS,
                         crate::events::SearchProgress { scanned, oldest_ts: oldest },
                     );
-                    if outcome.reached_start {
-                        reached_start = true;
-                    }
-                    if search_should_break(scanned, cap, oldest, until_ts, reached_start, canceled) {
-                        ready(ControlFlow::Break(()))
-                    } else {
-                        ready(ControlFlow::Continue(()))
-                    }
-                },
-            )
-            .await;
-        // Recover silently: if the shared paginator was busy (or any pagination
-        // error), keep whatever we matched from the cache pre-scan / earlier
-        // batches rather than surfacing an error. Emit a final progress tick.
-        if let Err(e) = outcome {
-            tracing::warn!("search back-pagination stopped early: {e}");
+                    break;
+                }
+            };
+            let batch_oldest = scan_batch(
+                outcome.events.into_iter().map(|e| e.raw().clone()),
+                &q,
+                until_ts,
+                room_id,
+                app_handle,
+                index,
+                &mut scanned,
+                &mut matched,
+            );
+            oldest = min_opt(oldest, batch_oldest);
             let _ = app_handle.emit(
                 crate::events::EVENT_SEARCH_PROGRESS,
                 crate::events::SearchProgress { scanned, oldest_ts: oldest },
             );
+            if outcome.reached_start {
+                reached_start = true;
+            }
+            if search_should_break(scanned, cap, oldest, until_ts, reached_start, canceled) {
+                break;
+            }
         }
     }
 
@@ -1122,8 +1126,8 @@ pub(crate) fn extract_relations<C>(
                 is_edit = true;
                 relates_to_event_id = Some(replacement.event_id.to_string());
             }
-            Relation::Reply { in_reply_to: r } => {
-                in_reply_to = Some(r.event_id.to_string());
+            Relation::Reply(r) => {
+                in_reply_to = Some(r.in_reply_to.event_id.to_string());
             }
             Relation::Thread(thread) => {
                 thread_root = Some(thread.event_id.to_string());
@@ -1163,7 +1167,7 @@ fn extract_encrypted_relations(
 ) -> (Option<String>, Option<String>) {
     use matrix_sdk::ruma::events::room::encrypted::Relation as EncRelation;
     match relates_to {
-        Some(EncRelation::Reply { in_reply_to }) => (Some(in_reply_to.event_id.to_string()), None),
+        Some(EncRelation::Reply(reply)) => (Some(reply.in_reply_to.event_id.to_string()), None),
         Some(EncRelation::Thread(thread)) => {
             (thread_reply_target(thread), Some(thread.event_id.to_string()))
         }
@@ -1194,9 +1198,7 @@ pub async fn send_message(
     if let Some(reply_event_id) = in_reply_to {
         let owned_id = OwnedEventId::try_from(reply_event_id)
             .map_err(|e| format!("Invalid reply event ID: {e}"))?;
-        content.relates_to = Some(Relation::Reply {
-            in_reply_to: InReplyTo::new(owned_id),
-        });
+        content.relates_to = Some(Relation::Reply(Reply::with_event_id(owned_id)));
     }
 
     let response = room
@@ -1204,7 +1206,7 @@ pub async fn send_message(
         .await
         .map_err(|e| format!("Failed to send message: {e}"))?;
 
-    let event_id = response.event_id.to_string();
+    let event_id = response.response.event_id.to_string();
     info!(event_id = %event_id, "Message sent");
     Ok(event_id)
 }
@@ -1229,7 +1231,7 @@ fn build_edit_content(
 
     use matrix_sdk::ruma::events::room::message::ReplacementMetadata;
     let mut content =
-        new_content.make_replacement(ReplacementMetadata::new(event_id.to_owned(), None), None);
+        new_content.make_replacement(ReplacementMetadata::new(event_id.to_owned(), None));
 
     // ruma's `make_replacement_body` inserts an empty `FormattedBody` for every
     // Text message before applying the `* ` fallback prefix, so a plain edit
@@ -1267,7 +1269,7 @@ pub async fn edit_message(
         .await
         .map_err(|e| format!("Failed to edit message: {e}"))?;
 
-    let response_event_id = response.event_id.to_string();
+    let response_event_id = response.response.event_id.to_string();
     info!(original = %event_id, edit_event = %response_event_id, "Message edited");
     Ok(response_event_id)
 }
@@ -1418,7 +1420,7 @@ async fn send_with_echo(
         .send(content)
         .await
         .map_err(|e| format!("Failed to send {what}: {e}"))?;
-    let event_id = response.event_id;
+    let event_id = response.response.event_id;
     info!(event_id = %event_id, "Sent {what}");
 
     let echo = match client.user_id() {
@@ -1670,7 +1672,7 @@ pub async fn get_message_revisions(
 
     let request = Request::new(room_id.into(), event_id.into(), RelationType::Replacement);
     let response = client
-        .send(request, None)
+        .send(request)
         .await
         .map_err(|e| format!("Failed to fetch revisions: {e}"))?;
 
@@ -2029,7 +2031,7 @@ mod tests {
     // --- aggregate_chunk ---
 
     fn raw_event(json: serde_json::Value) -> Raw<AnySyncTimelineEvent> {
-        Raw::new(&json).expect("serialize raw event").cast()
+        Raw::new(&json).expect("serialize raw event").cast_unchecked()
     }
 
     #[test]
@@ -2215,7 +2217,7 @@ mod tests {
                 "kty": "oct",
                 "key_ops": ["encrypt", "decrypt"],
                 "alg": "A256CTR",
-                "k": "aWQpLKGYcHNhbXBsZWtleWZvcnRlc3Rpbmcxc-8",
+                "k": "cXVhcmstdGVzdC1rZXktb2YtMzItYnl0ZXMtbG9uZyE",
                 "ext": true
             },
             "iv": "bGlicmFyeQAAAAAAAAAAAA",
