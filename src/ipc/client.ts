@@ -23,16 +23,23 @@ export async function login(
 /**
  * Result of a session-restore attempt. Mirrors the Rust `RestoreOutcome` enum.
  * Only `Invalid` means the stored session is dead and should be cleared — an
- * `Unavailable` (locked/unreachable keyring) must NOT trigger a wipe, or a
- * transient lock at startup would destroy the encrypted local store.
+ * `Unavailable` (locked/unreachable keyring) or `StoreUnavailable` (a local
+ * store that wouldn't open) must NOT trigger a wipe, or a transient failure at
+ * startup would destroy the encrypted local store and this device's keys.
  */
-export type RestoreOutcome = "Restored" | "NoSession" | "Unavailable" | "Invalid";
+export type RestoreOutcome =
+  | "Restored"
+  | "NoSession"
+  | "Unavailable"
+  | "StoreUnavailable"
+  | "Invalid";
 
 /**
  * Restore a previously saved session from the OS keyring. The returned outcome
  * tells the caller what to do: `Restored` → syncing; `NoSession` → show login;
- * `Unavailable` → show login with unlock guidance (do not clear); `Invalid` →
- * `clearStoredSession()` then show login.
+ * `Unavailable` → show login with unlock guidance (do not clear);
+ * `StoreUnavailable` → show login saying nothing was deleted (do not clear);
+ * `Invalid` → `clearStoredSession()` then show login.
  * Matches the Rust `restore_session` command.
  */
 export async function restoreSession(): Promise<RestoreOutcome> {

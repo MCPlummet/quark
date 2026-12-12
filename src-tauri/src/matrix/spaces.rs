@@ -44,7 +44,7 @@ pub async fn get_space_hierarchy(
     request.suggested_only = false;
 
     let response = client
-        .send(request, None)
+        .send(request)
         .await
         .map_err(|e| format!("Failed to get space hierarchy: {e}"))?;
 
@@ -54,20 +54,21 @@ pub async fn get_space_hierarchy(
         .skip(1) // First room is the space itself
         .map(|room_summary| {
             let is_space = room_summary
+                .summary
                 .room_type
                 .as_ref()
                 .map(|t| t == &matrix_sdk::ruma::room::RoomType::Space)
                 .unwrap_or(false);
 
             SpaceChild {
-                room_id: room_summary.room_id.to_string(),
-                name: room_summary.name.clone().map(String::from),
-                topic: room_summary.topic.clone(),
-                avatar_url: room_summary.avatar_url.as_ref().map(|u| u.to_string()),
+                room_id: room_summary.summary.room_id.to_string(),
+                name: room_summary.summary.name.clone().map(String::from),
+                topic: room_summary.summary.topic.clone(),
+                avatar_url: room_summary.summary.avatar_url.as_ref().map(|u| u.to_string()),
                 is_space,
-                member_count: Some(room_summary.num_joined_members.into()),
+                member_count: Some(room_summary.summary.num_joined_members.into()),
                 order: None,
-                canonical_alias: room_summary.canonical_alias.as_ref().map(|a| a.to_string()),
+                canonical_alias: room_summary.summary.canonical_alias.as_ref().map(|a| a.to_string()),
             }
         })
         .collect();
@@ -322,9 +323,11 @@ pub type ChildRemoval = (
     matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>,
 );
 
-/// Write space-child removals the SDK dropped into the local store (see
+/// Write space-child removals into the local store (see
 /// `room_list_watch::removed_space_children`). Called from the sync loop after
-/// the SDK has saved the response, so these land on top of it.
+/// the SDK has saved the response, so these land on top of it. matrix-sdk 0.9
+/// dropped these events; 0.20 stores them itself, so this now rewrites what is
+/// already there, until its removal (#190).
 pub async fn persist_child_removals(client: &Client, removals: Vec<ChildRemoval>) {
     if removals.is_empty() {
         return;
@@ -339,7 +342,7 @@ pub async fn persist_child_removals(client: &Client, removals: Vec<ChildRemoval>
             .or_default()
             .insert(child, raw);
     }
-    if let Err(e) = client.store().save_changes(&changes).await {
+    if let Err(e) = client.state_store().save_changes(&changes).await {
         warn!("Failed to record removed space children: {e}");
     }
 }
@@ -399,8 +402,8 @@ async fn reconcile_children(client: &Client, space: &matrix_sdk::Room, local: &[
     // The space's own entry carries all of its `children_state`; the rooms
     // after it are not needed.
     request.limit = Some(matrix_sdk::ruma::UInt::from(1u32));
-    let root = match client.send(request, None).await {
-        Ok(response) => response.rooms.into_iter().find(|r| r.room_id == space.room_id()),
+    let root = match client.send(request).await {
+        Ok(response) => response.rooms.into_iter().find(|r| r.summary.room_id == space.room_id()),
         Err(e) => {
             warn!("Could not check {key}'s children against the server: {e}");
             None
@@ -491,7 +494,7 @@ pub async fn get_space_children(
         let child = match known_room(&event.room_id) {
             Some(room) => SpaceChild {
                 room_id: event.room_id,
-                name: room.compute_display_name().await.ok().map(|n| n.to_string()),
+                name: room.display_name().await.ok().map(|n| n.to_string()),
                 topic: room.topic(),
                 avatar_url: room.avatar_url().map(|u| u.to_string()),
                 is_space: room.is_space(),

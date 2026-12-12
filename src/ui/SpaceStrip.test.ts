@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { SpaceStrip } from "./SpaceStrip.js";
+import { newShortcutView, newView, parseViews, stripOrder } from "../app/room_views.js";
 
 const SPACE_ICON = "data:image/png;base64,SPACE";
 const SPACE_ID = "!s:server";
@@ -190,6 +191,91 @@ describe("SpaceStrip", () => {
       itemEl()?.querySelector("img")?.dispatchEvent(new Event("error"));
       expect(glyph()).toBe("W");
       expect(badgeEl()?.textContent).toBe("3");
+    });
+  });
+
+  describe("tabs", () => {
+    const ids = () =>
+      [...strip.getElement().querySelectorAll<HTMLElement>(".space-strip__item")].map((el) => el.dataset.spaceId);
+
+    it("draws the built-in tabs around the spaces before any are set", () => {
+      strip.setSpaces([{ id: SPACE_ID, name: "Space" }]);
+      expect(ids()).toEqual(["__home__", "__all__", SPACE_ID, "__dms__", "__groups__"]);
+    });
+
+    it("draws the tabs it is given, top ones above the spaces and bottom ones below", () => {
+      const work = { ...newView("Work", []), icon: "W" };
+      const views = parseViews(null).filter((v) => v.id !== "__all__");
+      strip.setSpaces([{ id: SPACE_ID, name: "Space" }]);
+      strip.setViews(stripOrder([...views, work]));
+      expect(ids()).toEqual(["__home__", work.id, SPACE_ID, "__dms__", "__groups__"]);
+      const el = strip.getElement().querySelector<HTMLElement>(`[data-space-id="${work.id}"]`)!;
+      expect(el.textContent).toBe("W");
+      expect(el.getAttribute("aria-label")).toBe("Work");
+    });
+
+    it("sends a right-click on a tab to the tab menu, and on a space to the space menu", () => {
+      const onTab = vi.fn();
+      const onSpace = vi.fn();
+      strip.onViewContextMenu(onTab);
+      strip.onContextMenu(onSpace);
+      strip.setSpaces([{ id: SPACE_ID, name: "Space" }]);
+      const click = (id: string) =>
+        strip.getElement().querySelector(`[data-space-id="${CSS.escape(id)}"]`)!
+          .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 6 }));
+      click("__dms__");
+      click(SPACE_ID);
+      expect(onTab).toHaveBeenCalledWith("__dms__", 5, 6);
+      expect(onSpace).toHaveBeenCalledWith(SPACE_ID, 5, 6);
+      expect(onTab).toHaveBeenCalledTimes(1);
+    });
+
+    it("draws a shortcut tab's room avatar once it is known, and its icon until then", () => {
+      const dm = { ...newShortcutView({ room_id: "!dm:x", name: "Alice" }, []) };
+      strip.setSpaces([]);
+      strip.setViews([dm]);
+      const el = () => strip.getElement().querySelector<HTMLElement>(`[data-space-id="${dm.id}"]`)!;
+      expect(el().textContent).toBe("A");
+      expect(el().classList).toContain("space-strip__item--room");
+      strip.setRoomAvatar("!dm:x", "data:image/png;base64,AA==");
+      expect(el().querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AA==");
+      expect(strip.hasRoomAvatar("!dm:x")).toBe(true);
+      // Kept across a re-render, and dropped once no tab opens the room.
+      strip.setSpaces([{ id: SPACE_ID, name: "Space" }]);
+      expect(el().querySelector("img")).not.toBeNull();
+      strip.setViews([{ ...dm, roomId: "!other:x" }]);
+      expect(el().querySelector("img")).toBeNull();
+      expect(strip.hasRoomAvatar("!dm:x")).toBe(false);
+    });
+
+    it("keeps a shortcut tab's icon when its picture is turned off", () => {
+      const dm = { ...newShortcutView({ room_id: "!dm:x", name: "Alice" }, []), avatar: false };
+      strip.setSpaces([]);
+      strip.setViews([dm]);
+      strip.setRoomAvatar("!dm:x", "data:image/png;base64,AA==");
+      const el = strip.getElement().querySelector<HTMLElement>(`[data-space-id="${dm.id}"]`)!;
+      expect(el.querySelector("img")).toBeNull();
+      expect(el.textContent).toBe("A");
+    });
+
+    it("gives a right-click off every icon the strip menu, not the webview's", () => {
+      const onStrip = vi.fn();
+      const onTab = vi.fn();
+      strip.setSpaces([]);
+      strip.onStripContextMenu(onStrip);
+      strip.onViewContextMenu(onTab);
+      const fire = (el: Element) => {
+        const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 3, clientY: 4 });
+        el.dispatchEvent(e);
+        return e;
+      };
+      const bg = fire(strip.getElement());
+      expect(bg.defaultPrevented).toBe(true);
+      expect(onStrip).toHaveBeenCalledWith(3, 4);
+      // An icon's own menu wins; the strip's doesn't open as well.
+      fire(strip.getElement().querySelector('[data-space-id="__home__"]')!);
+      expect(onTab).toHaveBeenCalledTimes(1);
+      expect(onStrip).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -197,7 +197,7 @@ async fn thread_page(
     request.dir = Direction::Backward;
     request.from = from;
     request.limit = Some(UInt::from(THREAD_PAGE_SIZE));
-    let page = client.send(request, Some(RequestConfig::short_retry())).await?;
+    let page = client.send(request).with_request_config(RequestConfig::short_retry()).await?;
     let items = join_all(page.chunk.into_iter().map(|event| decrypted(room, event.cast()))).await;
     Ok(Page { items, next: page.next_batch })
 }
@@ -333,7 +333,7 @@ pub async fn send_thread_reply(
         .await
         .map_err(|e| format!("Failed to send thread reply: {e}"))?;
 
-    let event_id = response.event_id.to_string();
+    let event_id = response.response.event_id.to_string();
     info!(event_id = %event_id, thread_root = %thread_root_event_id, "Thread reply sent");
     Ok(event_id)
 }

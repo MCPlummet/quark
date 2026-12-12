@@ -9,7 +9,7 @@
 //! rather than as a third and fourth copy of the match.
 
 use matrix_sdk::ruma::events::{
-    relation::{InReplyTo, Thread as ThreadRelation},
+    relation::{Reply, Thread as ThreadRelation},
     room::message::Relation,
 };
 use matrix_sdk::ruma::OwnedEventId;
@@ -38,7 +38,7 @@ pub fn build_relation<C>(
     let reply_id = in_reply_to.map(|id| parse_id(id, "reply")).transpose()?;
 
     let Some(root) = thread_root else {
-        return Ok(reply_id.map(|id| Relation::Reply { in_reply_to: InReplyTo::new(id) }));
+        return Ok(reply_id.map(|id| Relation::Reply(Reply::with_event_id(id))));
     };
 
     let root_id = parse_id(root, "thread root")?;
@@ -96,8 +96,8 @@ mod tests {
     #[test]
     fn reply_alone_is_a_plain_reply() {
         match build(None, Some(REPLIED)) {
-            Some(Relation::Reply { in_reply_to }) => {
-                assert_eq!(in_reply_to.event_id, REPLIED);
+            Some(Relation::Reply(reply)) => {
+                assert_eq!(reply.in_reply_to.event_id, REPLIED);
             }
             other => panic!("expected a reply relation, got {other:?}"),
         }

@@ -78,3 +78,28 @@ describe("attemptSessionRestore with an unusable session", () => {
     expect(ipc.clearStoredSession).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("attemptSessionRestore with a store that won't open", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ipc.restoreSession.mockResolvedValue("StoreUnavailable");
+  });
+
+  it("keeps the store, which holds this device's keys, and shows login", async () => {
+    await expect(attemptSessionRestore(components)).resolves.toBe("login");
+    expect(ipc.clearStoredSession).not.toHaveBeenCalled();
+  });
+
+  it("says nothing was deleted and that signing in replaces it", async () => {
+    await attemptSessionRestore(components);
+    const [message, kind] = setStatus.mock.calls[0] as [string, string];
+    expect(kind).toBe("error");
+    expect(message).toMatch(/Nothing was deleted/);
+    expect(message).toMatch(/Signing in here instead replaces/);
+  });
+
+  it("replaces an iOS retry's \"will resume\" promise, which no longer holds", async () => {
+    await expect(attemptSessionRestore(components, true)).resolves.toBe("login");
+    expect(setStatus).toHaveBeenCalledWith(expect.stringMatching(/Nothing was deleted/), "error");
+  });
+});

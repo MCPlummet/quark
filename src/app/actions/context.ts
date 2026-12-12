@@ -16,7 +16,7 @@
 
 import { AppState } from "../state.js";
 import { registerAnimatedUrl } from "../animated_urls.js";
-import { markdownToHtml } from "../markdown.js";
+import { markdownToHtml, mapProse } from "../markdown.js";
 import { BUILTIN_EMOJI } from "../../data/unicode-emoji.js";
 
 import {
@@ -26,7 +26,8 @@ import {
 } from "../../ipc/index.js";
 
 import type { AppComponents } from "../../ui/App.js";
-import type { RoomInfo, TimelineEvent, RoomMember } from "../../ipc/types.js";
+import type { RoomInfo, TimelineEvent, RoomMember, ReactionGroup as IpcReactionGroup } from "../../ipc/types.js";
+import type { ReactionGroup } from "../../ui/Reactions.js";
 import type { RoomEntry } from "../../ui/RoomList.js";
 import type { MessageData, ReplyPreviewData } from "../../ui/Timeline.js";
 import type { ThreadMessageData } from "../../ui/ThreadView.js";
@@ -41,14 +42,13 @@ let _components: AppComponents | null = null;
 
 export function setComponents(components: AppComponents): void {
   _components = components;
-  // Give the timeline the resolvers it needs to render real avatars/display
-  // names on read-receipt chips without importing the app layer (keeps the
-  // UI → app dependency one-directional). Optional-chained so partial test
-  // mocks of `timeline` don't need to stub it.
-  components.timeline?.setReceiptResolvers?.({
-    avatarUrl: resolveSenderAvatarUrl,
-    displayName: resolveDisplayName,
-  });
+  // Give the timeline and thread panel the resolvers they need to render real
+  // avatars/display names on read-receipt chips and hover cards without
+  // importing the app layer (keeps the UI → app dependency one-directional).
+  // Optional-chained so partial test mocks don't need to stub them.
+  const userResolvers = { avatarUrl: resolveSenderAvatarUrl, displayName: resolveDisplayName };
+  components.timeline?.setReceiptResolvers?.(userResolvers);
+  components.threadView?.setUserResolvers?.(userResolvers);
 }
 
 export function getComponents(): AppComponents {
@@ -443,6 +443,18 @@ export function _resolveReactionImage(key: string): string | undefined {
   return _emojiImageCache.get(key);
 }
 
+/** Map IPC reaction groups to reaction-bar chips, with any custom emoji image
+ *  already downloaded. */
+export function _toReactionChips(reactions: IpcReactionGroup[]): ReactionGroup[] {
+  return reactions.map((r) => ({
+    key: r.key,
+    count: r.count,
+    own: r.own,
+    senders: r.senders,
+    imageUrl: _resolveReactionImage(r.key),
+  }));
+}
+
 // ── Reply previews ───────────────────────────────────────────────────────────
 
 /**
@@ -576,12 +588,7 @@ export function timelineEventToMessage(e: TimelineEvent, allEvents?: TimelineEve
     mediaEncryptionInfo: e.media_encryption_info ?? undefined,
     mediaThumbnailUrl: e.media_thumbnail_url ?? undefined,
     mediaThumbnailEncryptionInfo: e.media_thumbnail_encryption_info ?? undefined,
-    reactions: e.reactions?.map((r) => ({
-      key: r.key,
-      count: r.count,
-      own: r.own,
-      imageUrl: _resolveReactionImage(r.key),
-    })),
+    reactions: e.reactions ? _toReactionChips(e.reactions) : undefined,
     replyTo,
     isThreadRoot: threadRootCounts ? threadRootCounts.has(e.event_id) : undefined,
     threadReplyCount: threadRootCounts?.get(e.event_id)?.count,
@@ -645,12 +652,7 @@ export function timelineEventToThreadMessage(
     mediaEncryptionInfo: e.media_encryption_info ?? undefined,
     mediaThumbnailUrl: e.media_thumbnail_url ?? undefined,
     mediaThumbnailEncryptionInfo: e.media_thumbnail_encryption_info ?? undefined,
-    reactions: e.reactions?.map((r) => ({
-      key: r.key,
-      count: r.count,
-      own: r.own,
-      imageUrl: _resolveReactionImage(r.key),
-    })),
+    reactions: e.reactions ? _toReactionChips(e.reactions) : undefined,
     replyTo: e.in_reply_to ? replyPreviewFor(e.in_reply_to, ...lookups) : undefined,
   };
 }
@@ -675,10 +677,10 @@ export function roomMemberToEntry(m: RoomMember): MemberEntry {
 }
 
 /**
- * Build the HTML `formatted_body` for a compose-box message: inline markdown
- * (bold/italic/underline/strikethrough/spoiler/code, see {@link markdownToHtml})
- * plus custom-emoji shortcodes resolved to `<img data-mx-emoticon>` tags
- * (MSC2545).
+ * Build the HTML `formatted_body` for a compose-box message: markdown
+ * (bold/italic/underline/strikethrough/spoiler/code spans, quotes, fenced code
+ * blocks; see {@link markdownToHtml}) plus custom-emoji shortcodes outside code
+ * resolved to `<img data-mx-emoticon>` tags (MSC2545).
  *
  * Returns `undefined` if the body has no formatting and no resolvable custom
  * emoji, so the message is sent as plain text only.
@@ -719,14 +721,19 @@ export function replaceUnicodeEmojiShortcodes(text: string, roomId: string | nul
 /**
  * Prepare a compose-box string for sending: Unicode emoji shortcodes become
  * glyphs in the plain body, and the formatted body resolves custom-emoji
- * shortcodes to `<img data-mx-emoticon>` (plus inline markdown). `formattedBody`
+ * shortcodes to `<img data-mx-emoticon>` (plus markdown). `formattedBody`
  * is `undefined` when the result has no formatting and no custom emoji.
+ *
+ * Neither kind of shortcode is touched inside code: `a:b:a+b` is a Nix lambda,
+ * not `a` + 🅱️ + `a+b`. The plain body goes through {@link mapProse}, which
+ * splits prose from code exactly as markdownToHtml does, so the two bodies
+ * agree on what is code — and an edit doesn't bake a glyph into it.
  */
 export function prepareOutgoingBody(
   raw: string,
   roomId: string | null,
 ): { body: string; formattedBody: string | undefined } {
-  const body = replaceUnicodeEmojiShortcodes(raw, roomId);
+  const body = mapProse(raw, (prose) => replaceUnicodeEmojiShortcodes(prose, roomId));
   return { body, formattedBody: _buildFormattedBodyWithEmoji(body, roomId) };
 }
 
@@ -778,15 +785,7 @@ export async function _downloadReactionEmoji(
       for (const e of events) {
         const reactions = e.reactions ?? [];
         if (!reactions.some((r) => r.key === mxc)) continue;
-        timeline.updateMessageReactions(
-          e.event_id,
-          reactions.map((r) => ({
-            key: r.key,
-            count: r.count,
-            own: r.own,
-            imageUrl: _emojiImageCache.get(r.key),
-          }))
-        );
+        timeline.updateMessageReactions(e.event_id, _toReactionChips(reactions));
       }
     });
   }

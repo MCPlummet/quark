@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { bumpRoomActivity, resortPseudoSpaceView } from "./rooms.js";
+import { bumpRoomActivity, rerenderViewList } from "./rooms.js";
 import { setComponents } from "./context.js";
 import { AppState } from "../state.js";
 import { RoomList } from "../../ui/RoomList.js";
@@ -44,7 +44,7 @@ beforeEach(() => {
     currentSpaceId: "__dms__",
     spaceRoomIds: [],
   });
-  resortPseudoSpaceView();
+  rerenderViewList();
 });
 
 afterEach(() => {
@@ -75,7 +75,7 @@ describe("bumpRoomActivity", () => {
   });
 
   it("coalesces a burst of bumps into a single re-render", () => {
-    const spy = vi.spyOn(roomList, "setRooms");
+    const spy = vi.spyOn(roomList, "setSections");
     bumpRoomActivity("!c:x", 400);
     bumpRoomActivity("!b:x", 500);
     vi.runAllTimers();
@@ -113,7 +113,7 @@ describe("bumpRoomActivity", () => {
   });
 
   it("is a no-op for rooms missing from the cache", () => {
-    const spy = vi.spyOn(roomList, "setRooms");
+    const spy = vi.spyOn(roomList, "setSections");
     bumpRoomActivity("!nope:x", 999);
     vi.runAllTimers();
     expect(spy).not.toHaveBeenCalled();

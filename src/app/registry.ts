@@ -50,6 +50,10 @@ export type MenuSurface =
   | "room"
   | "space"
   | "section"
+  /** A room-list tab on the space strip (Home, All Rooms, your own). */
+  | "tab"
+  /** The space strip's empty space, below and between its icons. */
+  | "strip"
   /**
    * The mobile top bar's ⋮ menu. Mobile hides the desktop room header, which
    * carried the only pointer affordance for search and pinned messages, so
@@ -57,7 +61,12 @@ export type MenuSurface =
    */
   | "overflow"
   /** The room list header's `+`: new room, new space, browse the directory. */
-  | "create";
+  | "create"
+  /**
+   * Right-click inside the compose box. Desktop only: on touch the native
+   * selection callout is the editing UI, and a second one would fight it.
+   */
+  | "compose";
 
 /**
  * Non-menu places an action has a dedicated on-screen control. Declaring it
@@ -72,7 +81,9 @@ export type ChromeSurface =
   | "status-bar"
   | "drawer"
   | "settings"
-  | "timeline";
+  | "timeline"
+  /** The room list header's sort button, shown while a tab is listed. */
+  | "room-list-header";
 
 export interface BindingSpec {
   /** Key sequence in keymapManager's syntax, e.g. "gg" or "Ctrl-e". */
@@ -101,7 +112,46 @@ export interface MenuSpec {
   order: number;
   /** Rendered as destructive (leave, redact, …). */
   danger?: boolean;
+  /**
+   * What the row does when its `requires` fail against the menu's target.
+   * Hidden by default; "disable" keeps it listed but greyed, for rows whose
+   * absence would read as a missing feature — Edit and Delete on someone
+   * else's message.
+   */
+  whenUnavailable?: "hide" | "disable";
+  /**
+   * Hint for a key the platform owns rather than the keymap — Ctrl-x in a
+   * text field — or a glyph naming where the row goes (↗ leaves the app). Never
+   * set it for anything a quarkrc can rebind: those hints come from the live
+   * keymap, which is the reason this registry exists.
+   */
+  hint?: string;
+  /**
+   * Render as a toggle in the group's chip row rather than as a menu row, with
+   * this as its glyph. The label becomes the chip's tooltip.
+   */
+  chip?: string;
+  /** Chip glyph in the secondary accent (the inline-code chip). */
+  accent?: boolean;
 }
+
+/**
+ * Section-header titles for surfaces whose groups are named. A surface listed
+ * here draws a header strip above each group; any other surface separates its
+ * groups with a plain rule.
+ */
+export const MENU_SECTIONS: Readonly<Partial<Record<MenuSurface, Readonly<Record<number, string>>>>> = {
+  message: { 1: "respond", 2: "clipboard", 3: "selection", 4: "save", 5: "event" },
+  compose: { 1: "format", 2: "clipboard", 3: "selection", 4: "insert", 5: "draft" },
+};
+
+/** Why a compose-menu row needs no keyboard or touch path of its own. */
+const EDITING_EXEMPT =
+  "Restates an editing affordance the platform already gives keyboard and touch users — the text field's own keys and the native selection callout.";
+
+/** Why a formatting toggle has no touch path. */
+const FORMAT_EXEMPT =
+  "Touch has no compose menu by decision (#54): a custom mobile format bar duplicates the native selection callout poorly, and doing it properly needs native UIEditMenuInteraction / Android ActionMode work.";
 
 export interface ActionEntry {
   /** Stable identifier. Matches the dispatchAction case where one exists. */
@@ -351,25 +401,50 @@ const ACTION_LITERALS = [
     palette: false,
   },
   {
+    id: "copy-as-quote",
+    description: "Copy text as a markdown quote",
+    menus: [
+      { surface: "message", label: "Copy as quote", group: 2, order: 2 },
+      { surface: "compose", label: "Copy as quote", group: 3, order: 2 },
+    ],
+    palette: false,
+    parityExempt:
+      "`>` (quote-selection) is the keyboard form, and quotes straight into the compose box rather than via the clipboard.",
+  },
+  {
     // Mobile only, and expressed by the caller withholding the handler off
     // mobile rather than by a requirement: on desktop you select text by
     // dragging, and the row would be noise.
     id: "select-message-text",
     description: "Select text within the message",
     requires: ["message"],
-    menus: [{ surface: "message", label: "Select text", group: 2, order: 2 }],
+    menus: [{ surface: "message", label: "Select text", group: 2, order: 3 }],
     palette: false,
     parityExempt:
       "Keyboard users reach the same thing through enter-text-select (`o`), which is the richer form; this row exists because that path needs a caret and mobile has none.",
   },
   {
-    id: "view-raw-event",
-    description: "View the selected message's source event",
-    requires: ["message"],
-    menus: [{ surface: "message", label: "View raw event", group: 2, order: 3 }],
+    // Offered only with a selection, by the caller withholding the handler
+    // otherwise. Its label echoes the query, which the caller supplies.
+    id: "search-web",
+    description: "Search the web for the selected text",
+    menus: [
+      { surface: "message", label: "Search web", group: 3, order: 1, hint: "\u2197" },
+      { surface: "compose", label: "Search web", group: 3, order: 1, hint: "\u2197" },
+    ],
     palette: false,
     parityExempt:
-      "`:debug $eventId` is the keyboard form, and `:debug` covers the room's state; this row is the pointer shortcut to the same viewer.",
+      "Leaves the app for a browser search; the browser is the keyboard path, and a binding would be a shortcut to a URL.",
+  },
+  {
+    id: "copy-selection",
+    description: "Copy the selected text",
+    menus: [
+      { surface: "message", label: "Copy selected text", group: 3, order: 2, hint: "Ctrl-c" },
+      { surface: "compose", label: "Copy", group: 2, order: 2, hint: "Ctrl-c" },
+    ],
+    palette: false,
+    parityExempt: EDITING_EXEMPT,
   },
   {
     // Image messages only, and Photos only on a platform with a photo library
@@ -378,7 +453,7 @@ const ACTION_LITERALS = [
     id: "save-image-photos",
     description: "Save the selected image to Photos",
     requires: ["message"],
-    menus: [{ surface: "message", label: "Save to Photos", group: 2, order: 4 }],
+    menus: [{ surface: "message", label: "Save to Photos", group: 4, order: 1 }],
     palette: false,
     parityExempt:
       "Only exists on iOS and Android, which have no keyboard path to a message at all; the image viewer's photos button is the other way there.",
@@ -387,10 +462,19 @@ const ACTION_LITERALS = [
     id: "save-image-file",
     description: "Save the selected image as a file",
     requires: ["message"],
-    menus: [{ surface: "message", label: "Save as file", group: 2, order: 5 }],
+    menus: [{ surface: "message", label: "Save as file", group: 4, order: 2 }],
     palette: false,
     parityExempt:
       "Keyboard users open the image with Enter or `o` and press `s` in the viewer, which saves through the same dialog.",
+  },
+  {
+    id: "view-raw-event",
+    description: "View the selected message's source event",
+    requires: ["message"],
+    menus: [{ surface: "message", label: "View raw event", group: 5, order: 1 }],
+    palette: false,
+    parityExempt:
+      "`:debug $eventId` is the keyboard form, and `:debug` covers the room's state; this row is the pointer shortcut to the same viewer.",
   },
   {
     id: "edit",
@@ -400,7 +484,7 @@ const ACTION_LITERALS = [
       { sequence: "E", context: "global" },
       { sequence: "c", context: "global" },
     ],
-    menus: [{ surface: "message", label: "Edit", group: 3, order: 1 }],
+    menus: [{ surface: "message", label: "Edit", group: 5, order: 2, whenUnavailable: "disable" }],
     palette: false,
   },
   {
@@ -408,7 +492,7 @@ const ACTION_LITERALS = [
     description: "Delete the selected message",
     requires: ["own-message"],
     bindings: [{ sequence: "dd", context: "global" }],
-    menus: [{ surface: "message", label: "Delete", group: 3, order: 2, danger: true }],
+    menus: [{ surface: "message", label: "Delete", group: 5, order: 3, danger: true, whenUnavailable: "disable" }],
     palette: false,
   },
   {
@@ -435,6 +519,7 @@ const ACTION_LITERALS = [
     requires: ["room"],
     command: { name: "emoji" },
     bindings: [{ sequence: "Ctrl-e", context: "insert" }],
+    menus: [{ surface: "compose", label: "Emoji\u2026", group: 4, order: 1 }],
     chrome: ["compose"],
     palette: true,
   },
@@ -444,6 +529,7 @@ const ACTION_LITERALS = [
     requires: ["room"],
     command: { name: "gif" },
     bindings: [{ sequence: "Ctrl-g", context: "insert" }],
+    menus: [{ surface: "compose", label: "GIF\u2026", group: 4, order: 2 }],
     chrome: ["compose"],
     palette: true,
   },
@@ -463,27 +549,27 @@ const ACTION_LITERALS = [
     description: "Bold the selected text",
     requires: ["room"],
     bindings: [{ sequence: "Ctrl-b", context: "insert" }],
+    menus: [{ surface: "compose", label: "Bold \u2014 **text**", group: 1, order: 1, chip: "B" }],
     palette: false,
-    parityExempt:
-      "Keyboard-only by decision (#54): a custom mobile format bar duplicates the native selection callout poorly, and doing it properly needs native UIEditMenuInteraction / Android ActionMode work.",
+    parityExempt: FORMAT_EXEMPT,
   },
   {
     id: "format-italic",
     description: "Italicise the selected text",
     requires: ["room"],
     bindings: [{ sequence: "Ctrl-i", context: "insert" }],
+    menus: [{ surface: "compose", label: "Italic \u2014 *text*", group: 1, order: 2, chip: "I" }],
     palette: false,
-    parityExempt:
-      "Keyboard-only by decision (#54): a custom mobile format bar duplicates the native selection callout poorly, and doing it properly needs native UIEditMenuInteraction / Android ActionMode work.",
+    parityExempt: FORMAT_EXEMPT,
   },
   {
     id: "format-underline",
     description: "Underline the selected text",
     requires: ["room"],
     bindings: [{ sequence: "Ctrl-u", context: "insert" }],
+    menus: [{ surface: "compose", label: "Underline \u2014 __text__", group: 1, order: 3, chip: "U" }],
     palette: false,
-    parityExempt:
-      "Keyboard-only by decision (#54): a custom mobile format bar duplicates the native selection callout poorly, and doing it properly needs native UIEditMenuInteraction / Android ActionMode work.",
+    parityExempt: FORMAT_EXEMPT,
   },
   {
     id: "format-strikethrough",
@@ -491,9 +577,70 @@ const ACTION_LITERALS = [
     requires: ["room"],
     // Shift because there is no conventional bare chord for strikethrough.
     bindings: [{ sequence: "Ctrl-Shift-x", context: "insert" }],
+    menus: [{ surface: "compose", label: "Strikethrough \u2014 ~~text~~", group: 1, order: 4, chip: "S" }],
+    palette: false,
+    parityExempt: FORMAT_EXEMPT,
+  },
+  {
+    id: "format-spoiler",
+    description: "Mark the selected text as a spoiler",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Spoiler \u2014 ||text||", group: 1, order: 5, chip: "\u2016" }],
+    palette: false,
+    parityExempt: FORMAT_EXEMPT,
+  },
+  {
+    id: "format-code",
+    description: "Mark the selected text as inline code",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Inline code \u2014 `text`", group: 1, order: 6, chip: "`", accent: true }],
+    palette: false,
+    parityExempt: FORMAT_EXEMPT,
+  },
+  {
+    id: "cut",
+    description: "Cut the selected text",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Cut", group: 2, order: 1, hint: "Ctrl-x" }],
+    palette: false,
+    parityExempt: EDITING_EXEMPT,
+  },
+  {
+    id: "paste",
+    description: "Paste from the clipboard",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Paste", group: 2, order: 3, hint: "Ctrl-v" }],
+    palette: false,
+    parityExempt: EDITING_EXEMPT,
+  },
+  {
+    id: "attach-file",
+    description: "Attach a file",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Attach file\u2026", group: 4, order: 3 }],
+    chrome: ["compose"],
     palette: false,
     parityExempt:
-      "Keyboard-only by decision (#54): a custom mobile format bar duplicates the native selection callout poorly, and doing it properly needs native UIEditMenuInteraction / Android ActionMode work.",
+      "The file dialog it opens is itself pointer-driven; `:upload` is the keyboard form it is meant to become.",
+  },
+  {
+    id: "insert-mention",
+    description: "Start a mention",
+    requires: ["room"],
+    menus: [{ surface: "compose", label: "Mention\u2026", group: 4, order: 4, hint: "@" }],
+    palette: false,
+    parityExempt:
+      "Typing `@` is the keyboard and touch form; this row only types it for you at the caret.",
+  },
+  {
+    id: "discard-draft",
+    description: "Discard the draft, its staged attachments and any pending reply; while editing a message, cancel the edit",
+    requires: ["room"],
+    // Relabelled "Cancel edit" while a message is being edited (compose_menu.ts).
+    menus: [{ surface: "compose", label: "Discard draft", group: 5, order: 3, danger: true }],
+    palette: false,
+    parityExempt:
+      "Clearing the field and pressing Escape is the keyboard and touch form; the row does both in one step, and while editing it is Escape alone.",
   },
   {
     // #117. Compose Normal resolves these insert-context chords too (they are
@@ -504,8 +651,10 @@ const ACTION_LITERALS = [
     requires: ["room"],
     command: { name: "undo", aliases: ["u"] },
     bindings: [{ sequence: "Ctrl-z", context: "insert" }],
+    // No hint: the row prints whatever the live keymap binds.
+    menus: [{ surface: "compose", label: "Undo", group: 5, order: 1 }],
     parityExempt:
-      "Editing history of the text field itself, reached by keyboard and by :undo (palette). No on-screen control: where the platform has an undo command (macOS Edit menu, iOS shake) it reaches the same history through beforeinput; Android has none.",
+      "Editing history of the text field itself, reached by keyboard, by :undo (palette) and on desktop by the compose menu's Undo row. Touch has no compose menu (#54): where the platform has an undo command (macOS Edit menu, iOS shake) it reaches the same history through beforeinput; Android has none.",
   },
   {
     id: "compose-redo",
@@ -516,8 +665,9 @@ const ACTION_LITERALS = [
       { sequence: "Ctrl-Shift-z", context: "insert" },
       { sequence: "Ctrl-y", context: "insert" },
     ],
+    menus: [{ surface: "compose", label: "Redo", group: 5, order: 2 }],
     parityExempt:
-      "Editing history of the text field itself, reached by keyboard and by :redo (palette). The platform's own redo never has anything to redo (no native undo runs), so there is no touch route.",
+      "Editing history of the text field itself, reached by keyboard, by :redo (palette) and on desktop by the compose menu's Redo row. Touch has no compose menu (#54), and the platform's own redo never has anything to redo (no native undo runs), so there is no touch route.",
   },
 
   // ── Panels and dialogs ─────────────────────────────────────────────────
@@ -613,6 +763,14 @@ const ACTION_LITERALS = [
     description: "Open the debug viewer for this room",
     requires: ["room"],
     command: { name: "debug", args: "[cache|$eventId]" },
+  },
+  {
+    // The Web Inspector, in a build that has one; Settings → General → Debug
+    // says which this is and, where it can, switches it on.
+    id: "open-devtools",
+    description: "Open the Web Inspector (developer tools)",
+    command: { name: "inspect", aliases: ["devtools"] },
+    chrome: ["settings"],
   },
   {
     id: "help",
@@ -751,13 +909,14 @@ const ACTION_LITERALS = [
     menus: [
       { surface: "create", label: "New space", group: 1, order: 2 },
       { surface: "space", label: "New subspace", group: 2, order: 2 },
+      { surface: "strip", label: "New space", group: 2, order: 1 },
     ],
     chrome: ["space-strip"],
   },
   {
-    // Within the room's section of a space's list. Pseudo-spaces (Home, DMs,
-    // Groups) sort by activity and have no order to change; the menu rows are
-    // only offered where a move is possible.
+    // Within the room's section of a space's list or a tab's (which the first
+    // move makes hand-sorted); the menu rows are only offered where a move is
+    // possible.
     id: "move-room-up",
     description: "Move the room up in its space",
     requires: ["room"],
@@ -772,6 +931,119 @@ const ACTION_LITERALS = [
     bindings: [{ sequence: "J", context: "roomlist" }],
     menus: [{ surface: "room", label: "Move down", group: 3, order: 4 }],
     palette: true,
+  },
+
+  // ── Room tags ──────────────────────────────────────────────────────────
+  // Tabs filter and group by `m.tag`. Favourite gets a menu row each way, the
+  // same as mute; any other tag is typed (`:tag work`) or edited in the room
+  // settings' tags field.
+  {
+    id: "favourite-room",
+    description: "Mark this room as a favourite",
+    requires: ["room"],
+    command: { name: "favourite", aliases: ["fav", "favorite"] },
+    menus: [{ surface: "room", label: "Favourite", group: 3, order: 2.5 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "unfavourite-room",
+    description: "Remove this room from your favourites",
+    requires: ["room"],
+    command: { name: "unfavourite", aliases: ["unfav", "unfavorite"] },
+    menus: [{ surface: "room", label: "Unfavourite", group: 3, order: 2.5 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "tag-room",
+    description: "Tag this room (work, favourite, low priority, …)",
+    requires: ["room"],
+    command: { name: "tag", args: "<tag>" },
+    chrome: ["settings"],
+  },
+  {
+    id: "untag-room",
+    description: "Remove a tag from this room",
+    requires: ["room"],
+    command: { name: "untag", args: "<tag>" },
+    chrome: ["settings"],
+  },
+
+  // ── Room-list tabs ─────────────────────────────────────────────────────
+  // The tab menu is a right-click or long press on a tab in the space strip.
+  // From the keyboard each acts on the tab being viewed, and `:tabs` reaches
+  // every one of them, hidden tabs included.
+  {
+    id: "open-tabs",
+    description: "Show, hide, order and edit the room-list tabs",
+    requires: ["session"],
+    command: { name: "tabs", aliases: ["edittab"] },
+    menus: [{ surface: "tab", label: "Edit tab…", group: 1, order: 1 }, { surface: "strip", label: "Edit tabs…", group: 1, order: 2 }],
+    chrome: ["settings"],
+  },
+  {
+    id: "new-tab",
+    description: "Add a room-list tab",
+    requires: ["session"],
+    command: { name: "newtab", aliases: ["mktab"], args: "[name]" },
+    menus: [{ surface: "tab", label: "New tab…", group: 3, order: 1 }, { surface: "strip", label: "New tab…", group: 1, order: 1 }],
+  },
+  {
+    // A shortcut tab: the room alone, opened by selecting the tab, drawn with
+    // its avatar (a DM's, the other person's picture).
+    id: "pin-room-tab",
+    description: "Put this room or DM on the strip as a tab that opens it",
+    requires: ["room"],
+    command: { name: "pintab", aliases: ["tabroom"], args: "[room-id]" },
+    menus: [{ surface: "room", label: "Add as tab", group: 3, order: 2.7 }],
+  },
+  {
+    id: "hide-tab",
+    description: "Hide the room-list tab (bring it back from :tabs)",
+    requires: ["session"],
+    command: { name: "hidetab" },
+    menus: [{ surface: "tab", label: "Hide tab", group: 1, order: 2 }],
+  },
+  {
+    id: "move-tab-up",
+    description: "Move the tab up the strip",
+    requires: ["session"],
+    menus: [{ surface: "tab", label: "Move up", group: 2, order: 1 }],
+    palette: true,
+  },
+  {
+    id: "move-tab-down",
+    description: "Move the tab down the strip",
+    requires: ["session"],
+    menus: [{ surface: "tab", label: "Move down", group: 2, order: 2 }],
+    palette: true,
+  },
+  {
+    id: "sort-tab",
+    description: "Sort the tab being viewed: recent, unread, name, or by hand",
+    requires: ["session"],
+    command: { name: "sort", args: "<recent|unread|name|hand>" },
+    chrome: ["room-list-header"],
+  },
+  {
+    id: "group-tab",
+    description: "Group the tab being viewed: none, kind, space, or tag",
+    requires: ["session"],
+    command: { name: "group", args: "<none|kind|space|tag>" },
+    chrome: ["room-list-header"],
+  },
+  {
+    id: "reset-tab",
+    description: "Reset a built-in tab to how it ships",
+    requires: ["session"],
+    command: { name: "resettab" },
+    menus: [{ surface: "tab", label: "Reset tab", group: 4, order: 1 }],
+  },
+  {
+    id: "delete-tab",
+    description: "Delete a tab you made",
+    requires: ["session"],
+    command: { name: "deletetab", aliases: ["rmtab"] },
+    menus: [{ surface: "tab", label: "Delete tab", group: 4, order: 2, danger: true }],
   },
 
   // ── Membership ─────────────────────────────────────────────────────────
