@@ -1,3 +1,6 @@
+import { afterAll } from "vitest";
+import { highlightingSettled } from "./src/ui/code_highlight";
+
 // jsdom does not provide the CSS global, but components use CSS.escape() to
 // build attribute selectors from user-controlled IDs. Minimal escape for tests:
 // backslash-escape everything outside [a-zA-Z0-9_-].
@@ -18,3 +21,11 @@ if (typeof css.escape !== "function") {
 if (typeof Element !== "undefined" && typeof Element.prototype.scrollIntoView !== "function") {
   Element.prototype.scrollIntoView = function scrollIntoView(): void { /* no layout in jsdom */ };
 }
+
+// A code block is highlighted asynchronously. Its grammar loads with a dynamic
+// import, and jsdom has no Worker, so the in-thread engine runs it a task
+// later. A test that renders a block and ends can leave that job running.
+// If it finishes after the file's jsdom is torn down, it reaches for a
+// `document` that is gone, and Vitest fails the whole run on the unhandled
+// rejection. Wait for it while the DOM is still here.
+afterAll(() => highlightingSettled());

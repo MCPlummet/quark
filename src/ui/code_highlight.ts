@@ -751,6 +751,18 @@ function fallBack(orphans: Job[]): void {
 /** Jobs not yet done, by key, so a block that appears twice is highlighted once. */
 const inflight = new Map<string, { job: Job; promise: Promise<string | undefined> }>();
 
+/**
+ * Resolves once no job is in flight: every block handed to an engine has been
+ * highlighted or given up on, and its colours applied. The tests wait on this
+ * before a file's jsdom is torn down (vitest.setup.ts). Otherwise a highlight
+ * that outlives its test finishes against no `document` and fails the run.
+ */
+export async function highlightingSettled(): Promise<void> {
+  // `then` callbacks run in the order they were attached, so the one that
+  // applies a block's colours runs before this wait ends.
+  while (inflight.size > 0) await Promise.all(Array.from(inflight.values(), (entry) => entry.promise));
+}
+
 /** The block's checked HTML, from whichever engine is current; never rejects. */
 function highlightLater(block: CodeBlock, waiter: Waiter): Promise<string | undefined> {
   const shared = inflight.get(block.key);
