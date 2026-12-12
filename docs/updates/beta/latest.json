@@ -1,18 +1,18 @@
 {
-  "version": "0.24.0",
-  "pub_date": "2026-12-06T23:08:30Z",
+  "version": "0.25.0",
+  "pub_date": "2026-12-12T21:45:05Z",
   "platforms": {
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RFhSUG5BQVdJV3Fsd05uMm5ncHRSNGk1M2MrMi82clI5Y203UFpkZ05BS0M0bkZleURKVUxabDNaclpZYkMxdTFEK2ltdTlNcHBmUmpncGN2eEdiSkEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTk3MDEzCWZpbGU6UXVhcmtfMC4yNC4wX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4yNC4wClZuUWdneW9KdG5KRkh5dzV2TEV1RHBQQU1wMU5DUDZlOFZuVWhDWjYxVXhwUmNaWEVvZ2pOTXNZZFFESkRnUkt3Z0RYQUpqclRFOGl5eVJVUDJ3aEN3PT0K",
-      "url": "https://github.com/MCPlummet/quark/releases/download/v0.24.0/Quark_0.24.0_amd64.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RGZ2Wlh5eGJmZGk0bkl1bTdnREp0YlRyaXdKQUZJVHRlZFM0ZStOZ0xEYkc4SFdTUnM4ZlNXaXFTOE5MNDBFT2FXUjVkQmFJNzA1SU11QTNXQWVtZEFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTA5Njk2CWZpbGU6UXVhcmtfMC4yNS4wX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4yNS4wClFjbnM2OGtwTFhhUDRDeE5WOFNpYmdJdDZrL251eUM5NG85Y21lMVg1WE1zQVNlL0NGK1JRRHd6UXRsVzlZQ0NEWkxnK0pIZ2RiRzEzSnJuOTFVQ0JnPT0K",
+      "url": "https://github.com/MCPlummet/quark/releases/download/v0.25.0/Quark_0.25.0_amd64.AppImage"
     },
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RGU0Zjc4NzJFbmxGZUgrVGxnYlN5cTc2U2NUem9DRDRZSzQwTjNsTmZ0ejMvWVErdTZYQ3JZOXprbzVKNnNXTHZ6eHpuaHl1WU5majFXRmFXOWpnQVF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTk4MjE0CWZpbGU6UXVhcmsuYXBwLnRhci5negl2ZXJzaW9uOjAuMjQuMApXOWUwMzVGRkdEbENUOTZOQzhNWW9zNVN0L1R1SjRDMkNkQ1AveUZjLzF4NmN6cVJZQW9LbllzMndxcUFlTktNVFV4NHNMNmNUQ1c3S0FPMWVaSVdBZz09Cg==",
-      "url": "https://github.com/MCPlummet/quark/releases/download/v0.24.0/Quark_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RFEvT1ZUcHBZakRGU21UNWdydWZIKzQ3ZGd4eGFxN3RWZkJIcG9uOG0zTnZVakJYak54MnFxRExma0VqWkp5NFZ0OXk4ZWRaZlhpRHdoMFE4OG9xeHdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTExODM2CWZpbGU6UXVhcmsuYXBwLnRhci5negl2ZXJzaW9uOjAuMjUuMApKVzVkSEovUXpYdXhnT3dzRzduWnBIelU1MG1Ic0xXby9TOENrSmJncmIxRmMxOXBmbjRBZlYwLzNtbHM0dHFmY1VZaHRUTTd1S2ZGZEQySzNHeUxEQT09Cg==",
+      "url": "https://github.com/MCPlummet/quark/releases/download/v0.25.0/Quark_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RFFZN2QrVHB0cmhaSk5ycDZSR01NR25zOHgyS2FhMlFvWmprRjZoYmpua0hKVzBRZytJVnRJc2xuNUVXL2c4WlZLeVdNZ2NJMTN5WXRIVzlTMm5xY0FvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTk4NDEwCWZpbGU6UXVhcmtfMC4yNC4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjI0LjAKT1dwR0NqaHYxSWQ2S0Y3QTNVcnpCVkFRek8xakFiV2Q1MFRSM1gwWnhhb3BKRmdubGtmNTZQN3JyblJpYmJyMGwzejRYY3VnWitmLzAxWU1WN3RhQlE9PQo=",
-      "url": "https://github.com/MCPlummet/quark/releases/download/v0.24.0/Quark_0.24.0_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR09zUW0wUmI3RFUwNWdDeHBGRjh3cDlXakNFR2k4a0djQm9mSzJuNnY3QlBhQ1hnRDV1Sndmd2IzekhiVzJSSDRwQ2prV1h5b3JSRndmemxtbkZBR21rbElUNW1pOFFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTEwNDM4CWZpbGU6UXVhcmtfMC4yNS4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjI1LjAKV1dKM0k5eTBuNDVxVDdCYWFRTlVaUHloUCtTQkg4a1k4K0NRNTM1WmNBTHhvYnQrUzd1UDJ2aklZV01YUWtqRXFaVzRZOVhYTlJjSVI1MHpPREZOQlE9PQo=",
+      "url": "https://github.com/MCPlummet/quark/releases/download/v0.25.0/Quark_0.25.0_x64-setup.exe"
     }
   }
 }
