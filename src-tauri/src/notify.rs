@@ -206,7 +206,7 @@ pub async fn resolve_room_title(room: &matrix_sdk::Room) -> String {
 /// FNV-1a 32-bit over the string, as an `i32` notification id. The Android
 /// plugin uses `Int.MIN_VALUE` as its "no notification" intent sentinel, so
 /// that one value is remapped.
-fn stable_id(s: &str) -> i32 {
+pub(crate) fn stable_id(s: &str) -> i32 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in s.as_bytes() {
         hash ^= u32::from(*byte);
