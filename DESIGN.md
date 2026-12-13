@@ -1138,7 +1138,7 @@ replacing its event with one that has no `via`, and matrix-sdk 0.9 dropped any
 state event it could not deserialize — ruma requires `via` — so the SDK never
 stored a removal and the old child would have stayed listed forever. Every sync
 therefore writes those raw removal events into the store itself, before
-signalling the refresh (`room_list_watch::apply_sync_response` →
+signalling the refresh (`room_list_watch::SyncTap::flush` →
 `removed_space_children` → `spaces::persist_child_removals`). matrix-sdk 0.20
 no longer needs this: it stores state events by type and state key whatever
 their content, via-less removals included, so the write now repeats what the
@@ -1153,8 +1153,8 @@ One request per space per session, retried after ten minutes if it fails.
 
 **Keeping up with other clients.** The backend emits `quark://sync/rooms` when a
 sync response — the warm loop's, or a push wake's while the app is running —
-touches the room list (`matrix/room_list_watch.rs`; for Sliding Sync, through
-`SyncTap`, see *Core Protocol*): any invite,
+touches the room list (`matrix/room_list_watch.rs`, through a `SyncTap` on the
+client for either protocol, see *Core Protocol*): any invite,
 leave or knock section; in a joined room, our *own* `m.room.member` or a state
 event that changes a row or a space's shape (`m.room.name`, `avatar`,
 `canonical_alias`, `topic`, `create`, `encryption`, `tombstone`,
@@ -1835,10 +1835,15 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
     from a persisted `since` cursor.
   - **Sliding Sync (MSC4186)** — `auto` uses it when `/versions` advertises `org.matrix.simplified_msc3575`
     (stable flag preferred); `sliding` forces it, on the unstable endpoint if nothing is advertised. If
-    `/versions` can't be read at launch, the session keeps the protocol it last used. A server that answers
-    the first request with 404/405/`M_UNRECOGNIZED` drops the loop back to classic sync for that run.
-  - The Sliding Sync connection (`matrix/sliding.rs`, ID `quark`) has one list, `all_rooms`: every joined and
-    invited room, spaces included, sorted by recency and grown 50 rooms per request until it covers the
+    `/versions` can't be read at launch, the session keeps the protocol it last used. Until Sliding Sync has
+    worked once in a run, a 404/405/`M_UNRECOGNIZED` drops the loop back to classic sync for that run, and so
+    (under `auto` only) do three server errors in a row.
+  - Both protocols sit behind one `SyncSession` (`matrix/sync/`): `open` with a protocol and a purpose (the
+    warm loop, which long-polls, or a push wake, which never does), then `next` for each response. The warm
+    loop (`sync::run_warm`) and a push wake drive the same session type; backoff, fallback and how often to
+    retry are theirs.
+  - The Sliding Sync connection (`matrix/sync/sliding.rs`, ID `quark`) has one list, `all_rooms`: every joined
+    and invited room, spaces included, sorted by recency and grown 50 rooms per request until it covers the
     account (growth steps are answered at once; the loop long-polls only after that). Each room carries 20
     timeline events and the state the app reads from the store: name, topic, avatar, canonical alias,
     encryption, create, tombstone, join rules, history visibility, power levels, pinned events, member hints,
@@ -1847,16 +1852,22 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
     back to the room's heroes when their member event isn't stored. Extensions: to-device, E2EE, account
     data, receipts, typing.
   - The SDK turns each Sliding Sync response into the same shape as a classic one before running event
-    handlers, so `events.rs` and everything downstream is shared. Room-list changes, which classic sync reads
-    from the whole response, are rebuilt from the SDK's room-update broadcast plus a global account-data
-    handler (`room_list_watch::SyncTap`).
+    handlers, so `events.rs` and everything downstream is shared. Room-list changes are read from the SDK's
+    room-update broadcast plus a global account-data handler (`room_list_watch::SyncTap`), which the SDK feeds
+    for both protocols.
   - The position is persisted after every response (`share_pos`), so a relaunch or a push wake resumes the
-    connection rather than starting it over. `M_UNKNOWN_POS` (the server forgot the connection) starts a new
-    one at once, without backoff; the events it re-sends from before the reset don't notify, by the same gate
-    as the startup catch-up (`events::note_sync_restarted_from_scratch`).
-  - The store records which protocol the warm loop last used (`tel.quark.sync_protocol` custom value). A push
-    wake syncs with that protocol — a cold wake has no config or `/versions` to decide with, and a classic
-    wake from the classic token a Sliding Sync session left behind would replay everything since.
+    connection rather than starting it over. `M_UNKNOWN_POS` (the server forgot the connection) opens a new
+    connection, from the list's first batch; the first time at once, then with backoff until a response
+    succeeds.
+  - **Starting over.** A session that doesn't resume — a forgotten connection, or a protocol switch — re-sends
+    each room's latest events. The time of the last successful sync is kept in the store
+    (`tel.quark.last_synced_ms`); re-sent events older than that were delivered then, so they don't notify
+    (`events::raise_catch_up_floor`, the same gate as the startup catch-up; a push wake applies it to its own
+    collector). Newer ones were never delivered and notify as usual.
+  - The store records which protocol the warm loop last synced with (`tel.quark.sync_protocol`), written after
+    a session's first response. A push wake syncs with that protocol — a cold wake has no config or
+    `/versions` to decide with, and a classic wake from the classic token a Sliding Sync session left behind
+    would replay everything since.
   - Known gap: Synapse's Sliding Sync has no presence, so other users' presence does not update live under
     Sliding Sync.
 - [x] E2EE: Megolm via Vodozemac, cross-signing, key backup (SSSS)

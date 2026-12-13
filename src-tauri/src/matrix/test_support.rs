@@ -200,7 +200,7 @@ pub fn sliding_rooms(pos: &str, rooms: &[(&str, Vec<Value>)], global_account_dat
         .collect();
     json!({
         "pos": pos,
-        "lists": { crate::matrix::sliding::LIST_NAME: { "count": rooms.len() } },
+        "lists": { crate::matrix::sync::sliding::LIST_NAME: { "count": rooms.len() } },
         "rooms": rooms,
         "extensions": { "account_data": { "global": global_account_data, "rooms": {} } },
     })

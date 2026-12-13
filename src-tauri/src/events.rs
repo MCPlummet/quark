@@ -49,32 +49,36 @@ pub fn init_startup_time() {
     let _ = STARTUP_TIME_MS.set(now);
 }
 
-/// Wall-clock time (ms since UNIX epoch) of the last time the sync connection
-/// started over mid-session, zero if it never has.
+/// Wall-clock time (ms since UNIX epoch) below which a re-delivered event is
+/// catch-up, zero until a sync starts over mid-session.
 ///
-/// The same reasoning as [`STARTUP_TIME_MS`], for a Sliding Sync connection
-/// the server forgot (`M_UNKNOWN_POS`): the new connection re-sends each room's
-/// latest events, and the ones from before the reset were either notified then
-/// or read. Without this floor, every one that wasn't would notify now — a
-/// burst of stale notifications for rooms the user has already been through.
+/// The same reasoning as [`STARTUP_TIME_MS`], for a sync session that does not
+/// resume where the last one stopped — a Sliding Sync connection the server
+/// forgot, or a switch of protocol (see `matrix::sync`). The new session
+/// re-sends each room's latest events, and those from before the last
+/// successful sync were delivered then. Without this floor, every one of them
+/// not notified then would notify now: a burst of stale notifications for rooms
+/// the user has already been through.
 static CATCH_UP_FLOOR_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Note that the sync connection is starting over: events from before now that
-/// it re-delivers are catch-up, not news.
-pub fn note_sync_restarted_from_scratch() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    CATCH_UP_FLOOR_MS.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+/// Treat events sent before `at_ms` as catch-up from here on. Only ever raises
+/// the floor.
+pub fn raise_catch_up_floor(at_ms: u64) {
+    CATCH_UP_FLOOR_MS.fetch_max(at_ms, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Whether an event sent at `timestamp` predates what this session treats as
-/// new: app startup, or the last time the sync connection started over.
+/// new: app startup, or the floor a sync that started over set.
 fn is_catch_up(timestamp: u64) -> bool {
-    let startup = STARTUP_TIME_MS.get().copied().unwrap_or(0);
-    let floor = CATCH_UP_FLOOR_MS.load(std::sync::atomic::Ordering::Acquire);
-    timestamp < startup.max(floor)
+    catch_up_given(
+        timestamp,
+        STARTUP_TIME_MS.get().copied().unwrap_or(0),
+        CATCH_UP_FLOOR_MS.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+fn catch_up_given(timestamp: u64, startup_ms: u64, floor_ms: u64) -> bool {
+    timestamp < startup_ms.max(floor_ms)
 }
 
 /// Event IDs already surfaced as an OS notification, newest at the back.
@@ -773,14 +777,16 @@ mod tests {
     use serde_json;
 
     #[test]
-    fn a_connection_that_starts_over_makes_its_replay_catch_up() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        note_sync_restarted_from_scratch();
-        assert!(is_catch_up(now - 1_000), "re-sent from before the reset");
-        assert!(!is_catch_up(now + 60_000), "sent after the reset");
+    fn a_sync_that_starts_over_makes_only_its_replay_catch_up() {
+        let (startup, last_synced) = (1_000, 5_000);
+        // Before launch: catch-up whatever the floor says.
+        assert!(catch_up_given(999, startup, 0));
+        // Since launch, with no restart: news.
+        assert!(!catch_up_given(3_000, startup, 0));
+        // A restart's replay from before the last sync is catch-up; what
+        // arrived after it was never delivered, and is still news.
+        assert!(catch_up_given(3_000, startup, last_synced));
+        assert!(!catch_up_given(6_000, startup, last_synced));
     }
 
     // ── Push handoff ownership ────────────────────────────────────────────────

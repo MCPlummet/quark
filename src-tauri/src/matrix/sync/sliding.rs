@@ -1,5 +1,4 @@
-//! Sliding Sync (MSC4186): which sync protocol a session speaks, and how its
-//! Sliding Sync connection is shaped.
+//! Sliding Sync (MSC4186): how the session's connection is shaped.
 //!
 //! Quark reads everything it shows from the SDK's store and the event handlers
 //! in `events.rs`, and both work the same whichever protocol filled them: the
@@ -13,19 +12,15 @@
 //! matter before the long tail arrives — and lazy-loaded members, which the
 //! classic filter never asked for.
 //!
-//! The warm loop (`client::spawn_sync_loop`) and a push wake (`push_wake`)
-//! share one connection: same ID, same list, and the position persisted in the
-//! store after every response (`share_pos`), so either can resume where the
-//! other stopped. Which protocol the session last synced with is recorded in
-//! the store too ([`record_protocol`]), because a cold push wake has no config
-//! and no `/versions` of its own to decide with, and resuming the wrong
-//! protocol's position means replaying everything since the other one last ran.
+//! The warm loop and a push wake share one connection: same ID, same list, and
+//! the position persisted in the store after every response (`share_pos`), so
+//! either can resume where the other stopped.
 
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::sliding_sync::{PollTimeout, Version};
 use matrix_sdk::{Client, SlidingSync, SlidingSyncList, SlidingSyncMode};
-use tracing::{info, warn};
 
+use super::Purpose;
 use crate::config::app_config::SyncMode;
 
 /// The Sliding Sync connection ID (at most 16 characters, an SDK limit). Part
@@ -42,7 +37,7 @@ pub const LIST_NAME: &str = "all_rooms";
 const LIST_BATCH: u32 = 50;
 
 /// Timeline events per room, matching the classic sync filter's limit
-/// (`client::sync_filter`) so notifications and unread counts see the same
+/// (`classic::sync_filter`) so notifications and unread counts see the same
 /// window of a busy room whichever protocol delivered it.
 pub const TIMELINE_LIMIT: u32 = 20;
 
@@ -86,17 +81,6 @@ pub fn required_state() -> Vec<(StateEventType, String)> {
     STATE.iter().map(|(kind, key)| (StateEventType::from(*kind), (*key).to_owned())).collect()
 }
 
-/// Who is syncing on the connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose {
-    /// The app's long-lived loop: long-polls once the list covers every room.
-    Warm,
-    /// A push wake: one request, answered with whatever the server has. The
-    /// push already said there is something there, and a long poll on a woken
-    /// device is battery spent waiting for nothing.
-    Wake,
-}
-
 /// Build the session's Sliding Sync connection.
 ///
 /// The list starts small on every build and grows by [`LIST_BATCH`] per
@@ -107,6 +91,7 @@ pub async fn build(client: &Client, version: Version, purpose: Purpose) -> Resul
         .sync_mode(SlidingSyncMode::new_growing(LIST_BATCH))
         .timeline_limit(TIMELINE_LIMIT)
         .required_state(required_state());
+    // Once the list covers every room the SDK long-polls; a wake never should.
     if purpose == Purpose::Wake {
         list = list.requires_timeout(|_| PollTimeout::None);
     }
@@ -122,104 +107,6 @@ pub async fn build(client: &Client, version: Version, purpose: Purpose) -> Resul
         .map_err(|e| format!("Could not start Sliding Sync: {e}"))
 }
 
-/// The sync protocol a session uses.
-#[derive(Debug, Clone)]
-pub enum Protocol {
-    Classic,
-    Sliding(Version),
-}
-
-impl Protocol {
-    /// What [`record_protocol`] writes for this protocol.
-    fn marker(&self) -> &'static str {
-        match self {
-            Protocol::Classic => "classic",
-            Protocol::Sliding(Version::Stable) => "sliding-stable",
-            // `None` never reaches here (see `sliding_version`); written as the
-            // unstable endpoint, which is what an unadvertised server serves.
-            Protocol::Sliding(_) => "sliding-unstable",
-        }
-    }
-
-    fn from_marker(marker: &str) -> Option<Self> {
-        match marker {
-            "classic" => Some(Protocol::Classic),
-            "sliding-stable" => Some(Protocol::Sliding(Version::Stable)),
-            "sliding-unstable" => Some(Protocol::Sliding(Version::Unstable)),
-            _ => None,
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Protocol::Classic => "classic",
-            Protocol::Sliding(_) => "sliding",
-        }
-    }
-}
-
-/// Where in the state store [`record_protocol`] keeps its marker.
-const PROTOCOL_KEY: &[u8] = b"tel.quark.sync_protocol";
-
-/// Remember which protocol this session's warm loop syncs with.
-pub async fn record_protocol(client: &Client, protocol: &Protocol) {
-    let marker = protocol.marker();
-    if let Err(e) = client.state_store().set_custom_value(PROTOCOL_KEY, marker.as_bytes().to_vec()).await {
-        warn!("Could not record the sync protocol ({marker}): {e}");
-    }
-}
-
-/// The protocol this session last synced with. A session from before Sliding
-/// Sync support has no marker and has only ever synced classically.
-pub async fn recorded_protocol(client: &Client) -> Protocol {
-    match client.state_store().get_custom_value(PROTOCOL_KEY).await {
-        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(Protocol::from_marker)
-            .unwrap_or(Protocol::Classic),
-        Ok(None) => Protocol::Classic,
-        Err(e) => {
-            warn!("Could not read the recorded sync protocol: {e}");
-            Protocol::Classic
-        }
-    }
-}
-
-/// Decide which protocol the warm loop speaks, from the configured mode and the
-/// homeserver's `/versions`.
-///
-/// `auto` uses Sliding Sync only where the server advertises it. When
-/// `/versions` cannot be read (offline at launch, say) the session keeps the
-/// protocol it last used rather than guessing: switching protocols is a
-/// catch-up from wherever the other one stopped.
-pub async fn choose_protocol(client: &Client, mode: SyncMode) -> Protocol {
-    if mode == SyncMode::Classic {
-        return Protocol::Classic;
-    }
-    match client.supported_versions().await {
-        Ok(supported) => match sliding_version(&supported, mode) {
-            Some(version) => Protocol::Sliding(version),
-            None => {
-                info!("Homeserver does not advertise Sliding Sync; using classic sync");
-                Protocol::Classic
-            }
-        },
-        Err(e) => {
-            let last = recorded_protocol(client).await;
-            match (mode, last) {
-                (SyncMode::Sliding, Protocol::Classic) => {
-                    warn!("Could not read /versions ({e}); Sliding Sync forced, using the unstable endpoint");
-                    Protocol::Sliding(Version::Unstable)
-                }
-                (_, last) => {
-                    warn!("Could not read /versions ({e}); keeping the last sync protocol ({})", last.name());
-                    last
-                }
-            }
-        }
-    }
-}
-
 /// The Sliding Sync version to use given what the server advertises, or `None`
 /// for classic sync.
 ///
@@ -227,7 +114,7 @@ pub async fn choose_protocol(client: &Client, mode: SyncMode) -> Protocol {
 /// advertising neither gets classic sync under `auto`, and the unstable
 /// endpoint under a forced `sliding` — it is what Synapse served before the
 /// MSC merged and what other implementations serve without advertising.
-fn sliding_version(
+pub(super) fn sliding_version(
     supported: &matrix_sdk::ruma::api::SupportedVersions,
     mode: SyncMode,
 ) -> Option<Version> {
@@ -252,9 +139,8 @@ pub fn is_unsupported(error: &matrix_sdk::Error) -> bool {
 }
 
 /// Whether a Sliding Sync error is the server forgetting the connection
-/// (`M_UNKNOWN_POS`). The SDK has already dropped the position by the time the
-/// error surfaces, so the next request starts a new connection; there is
-/// nothing to back off from.
+/// (`M_UNKNOWN_POS`). The SDK has already dropped the stored position by the
+/// time the error surfaces, so a connection built after it starts over.
 pub fn is_unknown_pos(error: &matrix_sdk::Error) -> bool {
     use matrix_sdk::ruma::api::error::ErrorKind;
     matches!(error.client_api_error_kind(), Some(ErrorKind::UnknownPos))
@@ -291,22 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn classic_mode_never_asks_the_server() {
+    fn classic_mode_ignores_what_the_server_advertises() {
         let both = advertising(&[FeatureFlag::Msc4186Stable]);
         assert!(sliding_version(&both, SyncMode::Classic).is_none());
-    }
-
-    #[test]
-    fn the_protocol_marker_round_trips() {
-        for protocol in [
-            Protocol::Classic,
-            Protocol::Sliding(Version::Stable),
-            Protocol::Sliding(Version::Unstable),
-        ] {
-            let back = Protocol::from_marker(protocol.marker()).expect("known marker");
-            assert_eq!(back.marker(), protocol.marker());
-        }
-        assert!(Protocol::from_marker("sliding-sideways").is_none());
     }
 
     #[test]
@@ -405,17 +278,27 @@ mod connection_tests {
             second_request.url.query_pairs().find(|(k, _)| k == "pos").map(|(_, v)| v.into_owned())
         });
         assert_eq!(resumed.as_deref(), Some("pos-resume-1"));
-        // A wake answers at once rather than long-polling.
-        assert!(!second_request.url.query().unwrap_or("").contains("timeout="));
     }
 
+    /// Once the list covers every room the SDK long-polls; a wake must answer
+    /// at once even then. A fresh list is never fully loaded, so this needs a
+    /// second request on the same connection to see the difference.
     #[tokio::test]
-    async fn the_recorded_protocol_survives_in_the_store() {
+    async fn a_wake_never_long_polls_where_the_warm_loop_does() {
         let hs = TestHomeserver::new().await;
-        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Classic));
-        record_protocol(&hs.client, &Protocol::Sliding(Version::Stable)).await;
-        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Sliding(Version::Stable)));
-        record_protocol(&hs.client, &Protocol::Classic).await;
-        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Classic));
+        let room = "!ss-poll:example.org";
+        let _ss = hs.mount_sliding_sync(sliding_rooms("pos-poll", &[(room, vec![own_join()])], vec![])).await;
+
+        let mut timeouts = Vec::new();
+        for purpose in [Purpose::Warm, Purpose::Wake] {
+            let before = hs.sliding_sync_requests().await.len();
+            let sliding = build(&hs.client, Version::Unstable, purpose).await.unwrap();
+            one_response(&sliding).await;
+            one_response(&sliding).await;
+            let requests = hs.sliding_sync_requests().await;
+            let (second, _) = &requests[before + 1];
+            timeouts.push(second.url.query_pairs().any(|(k, _)| k == "timeout"));
+        }
+        assert_eq!(timeouts, [true, false], "the warm loop long-polls once loaded; a wake never does");
     }
 }
