@@ -695,83 +695,18 @@ fn spawn_sync_loop(
 
     let handle = tokio::spawn(async move {
         let _turn = take_sync_turn().await;
-        // Use Unavailable so Synapse does not write a presence update on every
-        // sync poll — avoids lock contention on the presence table.
-        let base_settings = SyncSettings::default()
-            .filter(sync_filter().into())
-            .set_presence(PresenceState::Unavailable);
-        // Same reason as the push path: without an explicit token the first
-        // sync of a freshly-built client is a full initial sync. Every attempt
-        // after this one gets its token from the cursor, which is re-read from
-        // the store rather than carried over from the settings the last attempt
-        // was built from.
-        let mut cursor = SyncCursor::new(stored_sync_token(&client).await);
-        let mut was_connected = false;
-        let mut backoff_secs: u64 = 1;
-
-        loop {
-            // `sync_with_callback` rather than `sync`, for the callback alone:
-            // it fires once per sync response, which is the only signal that
-            // this loop is *working* rather than merely alive. `sync` itself
-            // loops internally and returns only on error, so its `Ok` arm is
-            // reached about as often as never — reporting progress from there
-            // would leave the push path deferring to a loop that has been
-            // frozen or stuck in backoff for hours.
-            //
-            // It is also where room-list changes are noticed: the response has
-            // been folded into the store by the time the callback runs, so a
-            // refresh the frontend makes on the event already sees the room
-            // that was joined, left or renamed (see `room_list_watch`).
-            let progress = |response: matrix_sdk::sync::SyncResponse| {
-                let client = client.clone();
-                let app = app_handle.clone();
-                async move {
-                    crate::push_wake::note_warm_sync_progress();
-                    crate::matrix::room_list_watch::apply_sync_response(&client, &response, app.as_ref()).await;
-                    matrix_sdk::LoopCtrl::Continue
-                }
-            };
-            match client.sync_with_callback(cursor.settings(&base_settings), progress).await {
-                Ok(_) => {
-                    // Reset backoff on successful sync.
-                    backoff_secs = 1;
-
-                    info!("Sync completed");
-                    if !was_connected {
-                        was_connected = true;
-                        if let Some(ref handle) = app_handle {
-                            let _ = handle.emit(crate::events::EVENT_CONNECTED, true);
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("Sync error: {e}");
-                    if was_connected {
-                        was_connected = false;
-                        if let Some(ref handle) = app_handle {
-                            let _ = handle.emit(crate::events::EVENT_CONNECTED, false);
-                        }
-                    }
-
-                    // Pick up everything the failed call managed to sync
-                    // first. matrix-sdk persists each response's `next_batch`
-                    // before returning, so the store holds the last good
-                    // position — and re-reading it is what keeps this retry
-                    // from asking the server to replay from app launch.
-                    cursor.observe(stored_sync_token(&client).await);
-                    info!("Resuming sync from token: {}", cursor.token().unwrap_or("(none)"));
-
-                    // Exponential backoff with jitter to avoid thundering-herd
-                    // retries that can overwhelm the homeserver (e.g. causing
-                    // Synapse's OTK upload worker lock backoff to overflow).
-                    let jitter = rand::random::<u64>() % (backoff_secs.max(1));
-                    let delay = backoff_secs + jitter;
-                    info!("Retrying sync in {delay}s (backoff {backoff_secs}s + jitter {jitter}s)");
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                    backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
-                }
-            }
+        let mode = configured_sync_mode(app_handle.as_ref());
+        let protocol = crate::matrix::sliding::choose_protocol(&client, mode).await;
+        info!("Sync mode {mode:?}: using {} sync", protocol.name());
+        if let crate::matrix::sliding::Protocol::Sliding(version) = protocol.clone() {
+            crate::matrix::sliding::record_protocol(&client, &protocol).await;
+            // Returns only when the server turns out not to serve Sliding Sync
+            // after all; classic sync takes over for the rest of this loop.
+            run_sliding_loop(&client, app_handle.as_ref(), version).await;
+            warn!("Falling back to classic sync");
         }
+        crate::matrix::sliding::record_protocol(&client, &crate::matrix::sliding::Protocol::Classic).await;
+        run_classic_loop(&client, app_handle.as_ref()).await;
     });
 
     // Store the handle so future calls can abort this loop.
@@ -785,6 +720,185 @@ fn spawn_sync_loop(
     // of pushes restarting a freshly restarted loop again.
     crate::push_wake::set_warm_sync_active(true);
     true
+}
+
+/// The configured `[sync] mode`, or the default when there is no app to ask.
+fn configured_sync_mode(app: Option<&tauri::AppHandle>) -> crate::config::app_config::SyncMode {
+    use tauri::Manager;
+    app.and_then(|app| app.try_state::<Mutex<crate::config::app_config::AppConfig>>())
+        .and_then(|state| state.lock().ok().map(|config| config.sync.mode))
+        .unwrap_or_default()
+}
+
+/// Tell the frontend the connection came up or went down, on a change only.
+fn set_connected(app: Option<&tauri::AppHandle>, connected: &mut bool, now: bool) {
+    if *connected == now {
+        return;
+    }
+    *connected = now;
+    if let Some(handle) = app {
+        let _ = handle.emit(crate::events::EVENT_CONNECTED, now);
+    }
+}
+
+/// Exponential backoff with jitter, so retries can't become a thundering herd
+/// against the homeserver (e.g. causing Synapse's OTK upload worker lock
+/// backoff to overflow). Sleeps, then doubles `backoff_secs` up to the cap.
+async fn back_off(backoff_secs: &mut u64) {
+    let jitter = rand::random::<u64>() % ((*backoff_secs).max(1));
+    let delay = *backoff_secs + jitter;
+    info!("Retrying sync in {delay}s (backoff {backoff_secs}s + jitter {jitter}s)");
+    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    *backoff_secs = (*backoff_secs * 2).min(MAX_BACKOFF_SECS);
+}
+
+/// The classic `/v3/sync` long-poll, until the task is aborted.
+async fn run_classic_loop(client: &Client, app_handle: Option<&tauri::AppHandle>) {
+    // Use Unavailable so Synapse does not write a presence update on every
+    // sync poll — avoids lock contention on the presence table.
+    let base_settings = SyncSettings::default()
+        .filter(sync_filter().into())
+        .set_presence(PresenceState::Unavailable);
+    // Same reason as the push path: without an explicit token the first
+    // sync of a freshly-built client is a full initial sync. Every attempt
+    // after this one gets its token from the cursor, which is re-read from
+    // the store rather than carried over from the settings the last attempt
+    // was built from.
+    let mut cursor = SyncCursor::new(stored_sync_token(client).await);
+    let mut connected = false;
+    let mut backoff_secs: u64 = 1;
+
+    loop {
+        // `sync_with_callback` rather than `sync`, for the callback alone:
+        // it fires once per sync response, which is the only signal that
+        // this loop is *working* rather than merely alive. `sync` itself
+        // loops internally and returns only on error, so its `Ok` arm is
+        // reached about as often as never — reporting progress from there
+        // would leave the push path deferring to a loop that has been
+        // frozen or stuck in backoff for hours.
+        //
+        // It is also where room-list changes are noticed: the response has
+        // been folded into the store by the time the callback runs, so a
+        // refresh the frontend makes on the event already sees the room
+        // that was joined, left or renamed (see `room_list_watch`).
+        let progress = |response: matrix_sdk::sync::SyncResponse| {
+            let client = client.clone();
+            let app = app_handle.cloned();
+            async move {
+                crate::push_wake::note_warm_sync_progress();
+                crate::matrix::room_list_watch::apply_sync_response(&client, &response, app.as_ref()).await;
+                matrix_sdk::LoopCtrl::Continue
+            }
+        };
+        match client.sync_with_callback(cursor.settings(&base_settings), progress).await {
+            Ok(_) => {
+                backoff_secs = 1;
+                info!("Sync completed");
+                set_connected(app_handle, &mut connected, true);
+            }
+            Err(e) => {
+                error!("Sync error: {e}");
+                set_connected(app_handle, &mut connected, false);
+
+                // Pick up everything the failed call managed to sync
+                // first. matrix-sdk persists each response's `next_batch`
+                // before returning, so the store holds the last good
+                // position — and re-reading it is what keeps this retry
+                // from asking the server to replay from app launch.
+                cursor.observe(stored_sync_token(client).await);
+                info!("Resuming sync from token: {}", cursor.token().unwrap_or("(none)"));
+                back_off(&mut backoff_secs).await;
+            }
+        }
+    }
+}
+
+/// The Sliding Sync loop (see `matrix::sliding`), until the task is aborted —
+/// or until the server shows it does not serve Sliding Sync, which returns so
+/// the caller can fall back to classic sync.
+///
+/// The SDK's stream ends at the first error; the connection is then rebuilt
+/// from the position the SDK persisted after the last good response. Each
+/// response is what `sync_with_callback`'s callback is to the classic loop:
+/// the liveness signal the push path reads, and the point where room-list
+/// changes are noticed (through a [`SyncTap`]).
+///
+/// [`SyncTap`]: crate::matrix::room_list_watch::SyncTap
+async fn run_sliding_loop(
+    client: &Client,
+    app_handle: Option<&tauri::AppHandle>,
+    version: matrix_sdk::sliding_sync::Version,
+) {
+    use futures_util::StreamExt;
+
+    // Sliding Sync takes `set_presence` from the client rather than per
+    // request. Unavailable, as in the classic loop, so Synapse does not write
+    // a presence update on every poll.
+    if let Err(e) = client.set_presence(PresenceState::Unavailable, None, false).await {
+        warn!("Could not set sync presence: {e}");
+    }
+    let sliding = match crate::matrix::sliding::build(client, version, crate::matrix::sliding::Purpose::Warm).await {
+        Ok(sliding) => sliding,
+        Err(e) => {
+            error!("{e}");
+            return;
+        }
+    };
+    let mut tap = crate::matrix::room_list_watch::SyncTap::new(client);
+    let mut connected = false;
+    let mut ever_synced = false;
+    let mut backoff_secs: u64 = 1;
+
+    loop {
+        let failure = {
+            let stream = sliding.sync();
+            futures_util::pin_mut!(stream);
+            let mut failure = None;
+            while let Some(update) = stream.next().await {
+                match update {
+                    Ok(summary) => {
+                        crate::push_wake::note_warm_sync_progress();
+                        tap.flush(app_handle).await;
+                        backoff_secs = 1;
+                        if !ever_synced {
+                            info!("Sliding sync connected");
+                        }
+                        ever_synced = true;
+                        set_connected(app_handle, &mut connected, true);
+                        tracing::debug!(
+                            "Sliding sync response: {} room(s), lists {:?}",
+                            summary.rooms.len(),
+                            summary.lists
+                        );
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            failure
+        };
+
+        let Some(e) = failure else {
+            // Only `stop_sync` ends the stream without an error, and nothing
+            // calls it; rebuild rather than spin.
+            warn!("Sliding sync stream ended; restarting it");
+            back_off(&mut backoff_secs).await;
+            continue;
+        };
+        if crate::matrix::sliding::is_unknown_pos(&e) {
+            info!("Sliding sync connection expired on the server; starting a new one");
+            continue;
+        }
+        error!("Sliding sync error: {e}");
+        set_connected(app_handle, &mut connected, false);
+        if !ever_synced && crate::matrix::sliding::is_unsupported(&e) {
+            warn!("Homeserver does not serve Sliding Sync");
+            return;
+        }
+        back_off(&mut backoff_secs).await;
+    }
 }
 
 #[cfg(test)]

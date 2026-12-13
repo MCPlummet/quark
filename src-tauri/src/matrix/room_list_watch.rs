@@ -11,14 +11,16 @@
 //! [`apply_sync_response`] after the SDK has folded it into the store. That
 //! writes back the space-child removals the SDK drops, then runs
 //! [`room_list_changed`] and emits the event when it says so. Both paths
-//! advance the stored sync token, so a response one of them skips is never
-//! seen again.
+//! advance the stored sync position, so a response one of them skips is never
+//! seen again. Sliding Sync never hands over a whole response; its syncs go
+//! through [`SyncTap`], which rebuilds the parts this module reads.
 //! It is deliberately a cheap, conservative test over the raw events rather
 //! than a diff of the room list: a false positive costs one debounced refresh,
 //! a false negative is the bug this module exists to fix.
 
+use matrix_sdk::ruma::events::AnyGlobalAccountDataEvent;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::sync::SyncResponse;
+use matrix_sdk::sync::{RoomUpdates, SyncResponse};
 use matrix_sdk::Client;
 use serde::Deserialize;
 
@@ -30,12 +32,112 @@ use serde::Deserialize;
 /// push wake in a process with no app passes `None`: the store is what the app
 /// reads when it next starts.
 pub async fn apply_sync_response(client: &Client, response: &SyncResponse, app: Option<&tauri::AppHandle>) {
-    let removals = removed_space_children(response);
+    apply_room_updates(client, &response.rooms, &response.account_data, app).await;
+}
+
+/// [`apply_sync_response`] over the parts of a sync that matter here, for a
+/// sync that never hands back a whole [`SyncResponse`] — Sliding Sync yields
+/// only a summary, and its room updates reach us through the SDK's broadcast
+/// instead (see [`SyncTap`]).
+pub async fn apply_room_updates(
+    client: &Client,
+    rooms: &RoomUpdates,
+    account_data: &[Raw<AnyGlobalAccountDataEvent>],
+    app: Option<&tauri::AppHandle>,
+) {
+    let removals = removed_space_children_in(rooms);
     crate::matrix::spaces::persist_child_removals(client, removals).await;
     let Some(app) = app else { return };
     let own_user_id = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-    if room_list_changed(response, &own_user_id) {
+    if rooms_changed_list(rooms, account_data, &own_user_id) {
         crate::events::emit_room_list_changed(app);
+    }
+}
+
+/// What one Sliding Sync response did to the room list, collected as the SDK
+/// processes it.
+///
+/// Sliding Sync's stream yields an `UpdateSummary` — room IDs and list names —
+/// rather than the response, so the events this module inspects are gathered
+/// on the side: room updates from [`Client::subscribe_to_all_room_updates`]
+/// (sent once per response, after the store has it), and global account data
+/// from an event handler. Both are filled before the summary is yielded, so
+/// [`SyncTap::flush`] right after each one sees exactly that response.
+///
+/// Holds the handler for as long as it lives; dropping the tap (its sync loop
+/// stopping) takes it off the client.
+pub struct SyncTap {
+    client: Client,
+    rooms: tokio::sync::broadcast::Receiver<RoomUpdates>,
+    account_data: std::sync::Arc<std::sync::Mutex<Vec<Raw<AnyGlobalAccountDataEvent>>>>,
+    handler: Option<matrix_sdk::event_handler::EventHandlerHandle>,
+}
+
+impl SyncTap {
+    pub fn new(client: &Client) -> Self {
+        let account_data: std::sync::Arc<std::sync::Mutex<Vec<Raw<AnyGlobalAccountDataEvent>>>> =
+            Default::default();
+        let sink = account_data.clone();
+        let handler = client.add_event_handler(move |raw: Raw<AnyGlobalAccountDataEvent>| {
+            let sink = sink.clone();
+            async move {
+                // Only the types this module looks at; there is no reason to
+                // hold on to the rest.
+                if raw_is_room_list_account_data(&raw) {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
+                }
+            }
+        });
+        Self {
+            client: client.clone(),
+            rooms: client.subscribe_to_all_room_updates(),
+            account_data,
+            handler: Some(handler),
+        }
+    }
+
+    /// Apply everything collected since the last flush.
+    ///
+    /// A receiver that fell behind has lost room updates for good, so it
+    /// signals a refresh regardless: a false positive costs one debounced
+    /// re-read, a false negative is a stale room list.
+    pub async fn flush(&mut self, app: Option<&tauri::AppHandle>) {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let account_data =
+            std::mem::take(&mut *self.account_data.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut lagged = false;
+        let mut batches = Vec::new();
+        loop {
+            match self.rooms.try_recv() {
+                Ok(rooms) => batches.push(rooms),
+                Err(TryRecvError::Lagged(n)) => {
+                    tracing::warn!("Missed {n} room update batch(es); refreshing the room list");
+                    lagged = true;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        if batches.is_empty() {
+            batches.push(RoomUpdates::default());
+        }
+        for (i, rooms) in batches.iter().enumerate() {
+            // Account data is not per batch: hand it to the first only.
+            let data: &[Raw<AnyGlobalAccountDataEvent>] = if i == 0 { &account_data } else { &[] };
+            apply_room_updates(&self.client, rooms, data, app).await;
+        }
+        if lagged {
+            if let Some(app) = app {
+                crate::events::emit_room_list_changed(app);
+            }
+        }
+    }
+}
+
+impl Drop for SyncTap {
+    fn drop(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            self.client.remove_event_handler(handler);
+        }
     }
 }
 
@@ -123,11 +225,19 @@ fn raw_type_in<T>(raw: &Raw<T>, types: &[&str]) -> bool {
 /// moved. Joined rooms are checked event by event: a room joined since the
 /// last sync carries our own `m.room.member` join, in its state or timeline.
 pub fn room_list_changed(response: &SyncResponse, own_user_id: &str) -> bool {
-    let rooms = &response.rooms;
+    rooms_changed_list(&response.rooms, &response.account_data, own_user_id)
+}
+
+/// [`room_list_changed`] over a sync's room updates and global account data.
+pub fn rooms_changed_list(
+    rooms: &RoomUpdates,
+    account_data: &[Raw<AnyGlobalAccountDataEvent>],
+    own_user_id: &str,
+) -> bool {
     if !rooms.invited.is_empty() || !rooms.left.is_empty() || !rooms.knocked.is_empty() {
         return true;
     }
-    if response.account_data.iter().any(raw_is_room_list_account_data) {
+    if account_data.iter().any(raw_is_room_list_account_data) {
         return true;
     }
     rooms.joined.values().any(|update| {
@@ -180,8 +290,13 @@ fn child_removal<T>(raw: &Raw<T>) -> Option<String> {
 /// deserializes. Writing them again is now redundant but harmless; removing
 /// the workaround is tracked in #190.
 pub fn removed_space_children(response: &SyncResponse) -> Vec<crate::matrix::spaces::ChildRemoval> {
+    removed_space_children_in(&response.rooms)
+}
+
+/// [`removed_space_children`] over a sync's room updates.
+pub fn removed_space_children_in(rooms: &RoomUpdates) -> Vec<crate::matrix::spaces::ChildRemoval> {
     let mut out = Vec::new();
-    for (room_id, update) in &response.rooms.joined {
+    for (room_id, update) in &rooms.joined {
         for raw in state_events(&update.state) {
             if let Some(child) = child_removal(raw) {
                 out.push((room_id.clone(), child, raw.clone()));

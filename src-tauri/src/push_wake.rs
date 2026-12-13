@@ -1284,8 +1284,6 @@ async fn wake_sync(
     config: crate::notifications::NotificationConfig,
     out: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::NotificationSpec>>>,
 ) -> Result<(), String> {
-    use matrix_sdk::config::SyncSettings;
-
     // Only one party syncs on a client at a time. When the app's client is the
     // one handed back, a warm loop started while this wake runs waits for its
     // turn instead of flushing E2EE requests alongside it. Held until this
@@ -1306,6 +1304,36 @@ async fn wake_sync(
             span: span.clone(),
         },
     );
+
+    match crate::matrix::sliding::recorded_protocol(client).await {
+        crate::matrix::sliding::Protocol::Sliding(version) => wake_sync_sliding(client, version).await?,
+        crate::matrix::sliding::Protocol::Classic => wake_sync_classic(client).await?,
+    }
+
+    if let Some((oldest, newest)) = span.lock().ok().and_then(|s| *s) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        tracing::info!(
+            "Push wake saw events spanning {}s, oldest {}s before now",
+            (newest.saturating_sub(oldest)) / 1000,
+            (now.saturating_sub(oldest)) / 1000,
+        );
+    }
+    let suppressed = suppressed.load(Ordering::Relaxed);
+    if suppressed > 0 {
+        tracing::info!("Push wake skipped {suppressed} event(s) already read elsewhere");
+    }
+    let rendered = out.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!("Push wake rendered {rendered} notification(s)");
+    Ok(())
+}
+
+/// A push wake's classic `/v3/sync`: one request from the stored token,
+/// answered without long-polling.
+async fn wake_sync_classic(client: &matrix_sdk::Client) -> Result<(), String> {
+    use matrix_sdk::config::SyncSettings;
 
     // `timeout(0)` asks the homeserver to answer with whatever it has instead of
     // long-polling. The push already told us there is something there, and a
@@ -1365,25 +1393,55 @@ async fn wake_sync(
     } else {
         tracing::info!("Push wake advanced the sync token to {}", describe_token(&token_after));
     }
-
-    if let Some((oldest, newest)) = span.lock().ok().and_then(|s| *s) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        tracing::info!(
-            "Push wake saw events spanning {}s, oldest {}s before now",
-            (newest.saturating_sub(oldest)) / 1000,
-            (now.saturating_sub(oldest)) / 1000,
-        );
-    }
-    let suppressed = suppressed.load(Ordering::Relaxed);
-    if suppressed > 0 {
-        tracing::info!("Push wake skipped {suppressed} event(s) already read elsewhere");
-    }
-    let rendered = out.lock().unwrap_or_else(|e| e.into_inner()).len();
-    tracing::info!("Push wake rendered {rendered} notification(s)");
     Ok(())
+}
+
+/// A push wake's Sliding Sync: one request on the warm loop's connection,
+/// resumed from the position it persisted, answered without long-polling.
+///
+/// The list is the warm loop's own, starting from its first batch of most
+/// recently active rooms — which is where a room with a new event sorts. The
+/// position this leaves in the store is where the warm loop resumes.
+async fn wake_sync_sliding(
+    client: &matrix_sdk::Client,
+    version: matrix_sdk::sliding_sync::Version,
+) -> Result<(), String> {
+    use futures_util::StreamExt;
+
+    if let Err(e) = client
+        .set_presence(matrix_sdk::ruma::presence::PresenceState::Unavailable, None, false)
+        .await
+    {
+        tracing::warn!("Could not set sync presence: {e}");
+    }
+    let sliding =
+        crate::matrix::sliding::build(client, version, crate::matrix::sliding::Purpose::Wake).await?;
+    let mut tap = crate::matrix::room_list_watch::SyncTap::new(client);
+
+    // A second attempt only for a connection the server has forgotten: the SDK
+    // drops the position with the error, and the retry opens a fresh one.
+    for attempt in 0..2 {
+        let stream = sliding.sync();
+        futures_util::pin_mut!(stream);
+        match stream.next().await {
+            Some(Ok(summary)) => {
+                // What the warm loop does with every response; the position
+                // has moved past this one, so the warm loop will never see it.
+                tap.flush(app_handle()).await;
+                tracing::info!(
+                    "Push wake (sliding sync) updated {} room(s)",
+                    summary.rooms.len()
+                );
+                return Ok(());
+            }
+            Some(Err(e)) if attempt == 0 && crate::matrix::sliding::is_unknown_pos(&e) => {
+                tracing::info!("Push wake: sliding sync connection expired; opening a new one");
+            }
+            Some(Err(e)) => return Err(format!("Push sync failed: {e}")),
+            None => return Err("Push sync ended without a response".to_owned()),
+        }
+    }
+    Err("Push sync failed: the sliding sync connection kept expiring".to_owned())
 }
 
 /// A short, stable fingerprint of a sync token for logs.
