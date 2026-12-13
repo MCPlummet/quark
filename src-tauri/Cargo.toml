@@ -1,6 +1,6 @@
 [package]
 name = "quark"
-version = "0.25.0"
+version = "0.25.1"
 edition = "2021"
 # matrix-sdk 0.20's MSRV. flake.nix reads this to decide whether the host
 # nixpkgs' rustc can build Quark or a rust-overlay toolchain has to.
