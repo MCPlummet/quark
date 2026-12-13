@@ -91,6 +91,12 @@ On macOS the build produces a `Quark.app`; nix-darwin copies it into
 shell. Both are read-only, so the in-app updater turns itself off — upgrade with
 `nix flake update` instead.
 
+With `inputs.nixpkgs.follows`, Quark builds with your nixpkgs' Rust toolchain
+when it is new enough. When it is older than the dependency tree's minimum
+(`rust-version` in `src-tauri/Cargo.toml` — currently 1.96, newer than
+nixos-26.05's 1.95), the flake builds with a stable toolchain from its locked
+`rust-overlay` instead, so a stable-channel host still works.
+
 ### Run it
 
 ```bash

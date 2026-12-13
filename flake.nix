@@ -11,6 +11,31 @@
   };
 
   outputs = { self, nixpkgs, rust-overlay, flake-utils }:
+    let
+      # The oldest rustc the dependency tree builds with: `rust-version` in
+      # src-tauri/Cargo.toml, which tracks matrix-sdk's own MSRV.
+      msrv = (nixpkgs.lib.importTOML ./src-tauri/Cargo.toml).package.rust-version;
+
+      # The installable package (nix/package.nix), built against `pkgs`.
+      #
+      # It uses nixpkgs' stock rustPlatform whenever that rustc is new enough.
+      # A host flake that sets `inputs.nixpkgs.follows` to a stable channel can
+      # hand us a rustc older than matrix-sdk's MSRV (nixos-26.05 ships 1.95
+      # while matrix-sdk 0.20 wants 1.96), and cargo then refuses to build. In
+      # that case only, build with the newest stable toolchain from the locked
+      # rust-overlay instead. The branch is lazy, so on a new-enough nixpkgs the
+      # overlay is never evaluated and nothing extra is downloaded.
+      mkQuark = pkgs:
+        let
+          rustBin = pkgs.rust-bin or (pkgs.extend rust-overlay.overlays.default).rust-bin;
+          toolchain = rustBin.stable.latest.minimal;
+        in
+        pkgs.callPackage ./nix/package.nix (
+          nixpkgs.lib.optionalAttrs (nixpkgs.lib.versionOlder pkgs.rustc.version msrv) {
+            rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+          }
+        );
+    in
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ (import rust-overlay) ];
@@ -78,9 +103,8 @@
             abiVersions = [ "x86_64" ];
           };
 
-        # The installable package (nix/package.nix). Built with nixpkgs'
-        # stock rustPlatform — rust-overlay is only for the dev shell.
-        quark = pkgs.callPackage ./nix/package.nix { };
+        # The installable package — see mkQuark above for which rustc builds it.
+        quark = mkQuark pkgs;
 
         # Rust toolchain — stable + wasm target for Tauri bundler
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
@@ -331,7 +355,7 @@
       # For host flakes that prefer `pkgs.quark` over
       # `inputs.quark.packages.<system>.default`.
       overlays.default = final: prev: {
-        quark = final.callPackage ./nix/package.nix { };
+        quark = mkQuark final;
       };
     };
 }
