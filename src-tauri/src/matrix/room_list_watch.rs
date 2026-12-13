@@ -97,11 +97,26 @@ impl SyncTap {
     }
 
     /// Apply everything collected since the last flush.
-    ///
-    /// A receiver that fell behind has lost room updates for good, so it
-    /// signals a refresh regardless: a false positive costs one debounced
-    /// re-read, a false negative is a stale room list.
     pub async fn flush(&mut self, app: Option<&tauri::AppHandle>) {
+        let Collected { batches, account_data, lagged } = self.collect();
+        for (i, rooms) in batches.iter().enumerate() {
+            // Account data is not per batch: hand it to the first only.
+            let data: &[Raw<AnyGlobalAccountDataEvent>] = if i == 0 { &account_data } else { &[] };
+            apply_room_updates(&self.client, rooms, data, app).await;
+        }
+        if lagged {
+            if let Some(app) = app {
+                crate::events::emit_room_list_changed(app);
+            }
+        }
+    }
+
+    /// Take everything collected since the last call.
+    ///
+    /// A receiver that fell behind has lost room updates for good, so that is
+    /// reported as `lagged` and signals a refresh regardless: a false positive
+    /// costs one debounced re-read, a false negative is a stale room list.
+    fn collect(&mut self) -> Collected {
         use tokio::sync::broadcast::error::TryRecvError;
         let account_data =
             std::mem::take(&mut *self.account_data.lock().unwrap_or_else(|e| e.into_inner()));
@@ -117,20 +132,18 @@ impl SyncTap {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
-        if batches.is_empty() {
+        if batches.is_empty() && !account_data.is_empty() {
             batches.push(RoomUpdates::default());
         }
-        for (i, rooms) in batches.iter().enumerate() {
-            // Account data is not per batch: hand it to the first only.
-            let data: &[Raw<AnyGlobalAccountDataEvent>] = if i == 0 { &account_data } else { &[] };
-            apply_room_updates(&self.client, rooms, data, app).await;
-        }
-        if lagged {
-            if let Some(app) = app {
-                crate::events::emit_room_list_changed(app);
-            }
-        }
+        Collected { batches, account_data, lagged }
     }
+}
+
+/// What a [`SyncTap`] gathered from the responses since it last flushed.
+struct Collected {
+    batches: Vec<RoomUpdates>,
+    account_data: Vec<Raw<AnyGlobalAccountDataEvent>>,
+    lagged: bool,
 }
 
 impl Drop for SyncTap {
@@ -316,6 +329,67 @@ mod tests {
     use super::*;
 
     const ME: &str = "@me:example.org";
+
+    #[tokio::test]
+    async fn a_sync_tap_sees_what_a_sliding_sync_response_changed() {
+        use crate::matrix::test_support::{own_join, sliding_rooms, TestHomeserver};
+        use futures_util::StreamExt;
+
+        let hs = TestHomeserver::new().await;
+        let room = "!tap-joined:example.org";
+        let direct = serde_json::json!({ "type": "m.direct", "content": {} });
+        let _ss = hs.mount_sliding_sync(sliding_rooms("tap-1", &[(room, vec![own_join()])], vec![direct])).await;
+
+        let mut tap = SyncTap::new(&hs.client);
+        let sliding = crate::matrix::sliding::build(
+            &hs.client,
+            matrix_sdk::sliding_sync::Version::Unstable,
+            crate::matrix::sliding::Purpose::Wake,
+        )
+        .await
+        .unwrap();
+        {
+            let stream = sliding.sync();
+            futures_util::pin_mut!(stream);
+            stream.next().await.unwrap().unwrap();
+        }
+
+        let Collected { batches, account_data, lagged } = tap.collect();
+        assert!(!lagged);
+        assert!(batches.iter().any(|rooms| rooms.joined.keys().any(|id| id.as_str() == room)));
+        assert_eq!(account_data.len(), 1, "m.direct re-files rooms, so it is kept");
+        assert!(rooms_changed_list(&batches[0], &account_data, ME));
+
+        // Nothing new since: the next flush has nothing to say.
+        let again = tap.collect();
+        assert!(again.batches.is_empty() && again.account_data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_sync_tap_takes_its_handler_off_the_client() {
+        use crate::matrix::test_support::{sliding_rooms, TestHomeserver};
+        use futures_util::StreamExt;
+
+        let hs = TestHomeserver::new().await;
+        let first = SyncTap::new(&hs.client);
+        let sink = first.account_data.clone();
+        drop(first);
+
+        let direct = serde_json::json!({ "type": "m.direct", "content": {} });
+        let _ss = hs.mount_sliding_sync(sliding_rooms("tap-drop-1", &[], vec![direct])).await;
+        let sliding = crate::matrix::sliding::build(
+            &hs.client,
+            matrix_sdk::sliding_sync::Version::Unstable,
+            crate::matrix::sliding::Purpose::Wake,
+        )
+        .await
+        .unwrap();
+        let stream = sliding.sync();
+        futures_util::pin_mut!(stream);
+        stream.next().await.unwrap().unwrap();
+
+        assert!(sink.lock().unwrap().is_empty(), "a dropped tap collects nothing");
+    }
 
     #[test]
     fn our_own_membership_changes_the_list() {

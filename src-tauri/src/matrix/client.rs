@@ -889,6 +889,7 @@ async fn run_sliding_loop(
         };
         if crate::matrix::sliding::is_unknown_pos(&e) {
             info!("Sliding sync connection expired on the server; starting a new one");
+            crate::events::note_sync_restarted_from_scratch();
             continue;
         }
         error!("Sliding sync error: {e}");

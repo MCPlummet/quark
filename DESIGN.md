@@ -49,7 +49,7 @@ The backend handles all Matrix protocol interaction and exposes commands to the 
 
 **Responsibilities:**
 - Login (OIDC via MAS + legacy password fallback)
-- Sync loop, room list management & subscriptions — classic v3 `/sync` (see *Core Protocol* below)
+- Sync loop, room list management & subscriptions — Sliding Sync (MSC4186) where the homeserver offers it, classic v3 `/sync` otherwise (see *Core Protocol* below)
 - Sending/receiving messages, reactions, edits, redactions
 - E2EE: device verification (SAS emoji), key backup, cross-signing
 - Media download/upload with authenticated media (MSC3916)
@@ -1153,7 +1153,8 @@ One request per space per session, retried after ten minutes if it fails.
 
 **Keeping up with other clients.** The backend emits `quark://sync/rooms` when a
 sync response — the warm loop's, or a push wake's while the app is running —
-touches the room list (`matrix/room_list_watch.rs`): any invite,
+touches the room list (`matrix/room_list_watch.rs`; for Sliding Sync, through
+`SyncTap`, see *Core Protocol*): any invite,
 leave or knock section; in a joined room, our *own* `m.room.member` or a state
 event that changes a row or a space's shape (`m.room.name`, `avatar`,
 `canonical_alias`, `topic`, `create`, `encryption`, `tombstone`,
@@ -1541,6 +1542,7 @@ set shortcode_preview=true    " show emoji preview while typing :shortcode:
 set gif_provider=klipy        " klipy | giphy
 set gif_rating=pg             " g | pg | pg-13 | r
 set home_dm_limit=12          " chats shown on the Home canvas
+set sync_mode=auto            " auto | sliding | classic
 ```
 
 **Map command syntax:**
@@ -1827,11 +1829,36 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 
 ### Core Protocol
 - [x] Login: OIDC (MAS) + legacy password + SSO
-- [x] Sync: classic v3 `/sync` — long-poll against a server-side filter, resumed from a persisted `since` cursor
-- [ ] Sliding Sync (MSC4186) — **not implemented.** The backend is on matrix-sdk 0.20 (upgraded from 0.9 as the
-      first step of #57), where sliding sync is no longer feature-gated, but nothing uses it yet. The upgrade kept the
-      classic v3 loop (`sync`, `sync_once` and `sync_with_callback` are all still there), so adopting sliding sync is
-      separate work: it reshapes the sync loop, the persisted sync token, the push wake path and the room list.
+- [x] Sync: two protocols, chosen by `[sync] mode` (`auto` | `sliding` | `classic`, default `auto`; also
+      Settings → General → Sync and `:set sync_mode=…`). Changing it restarts the sync loop.
+  - **Classic** — v3 `/sync` long-poll against a server-side filter (20 timeline events per room), resumed
+    from a persisted `since` cursor.
+  - **Sliding Sync (MSC4186)** — `auto` uses it when `/versions` advertises `org.matrix.simplified_msc3575`
+    (stable flag preferred); `sliding` forces it, on the unstable endpoint if nothing is advertised. If
+    `/versions` can't be read at launch, the session keeps the protocol it last used. A server that answers
+    the first request with 404/405/`M_UNRECOGNIZED` drops the loop back to classic sync for that run.
+  - The Sliding Sync connection (`matrix/sliding.rs`, ID `quark`) has one list, `all_rooms`: every joined and
+    invited room, spaces included, sorted by recency and grown 50 rooms per request until it covers the
+    account (growth steps are answered at once; the loop long-polls only after that). Each room carries 20
+    timeline events and the state the app reads from the store: name, topic, avatar, canonical alias,
+    encryption, create, tombstone, join rules, history visibility, power levels, pinned events, member hints,
+    every `m.space.child` / `m.space.parent`, every `im.ponies.room_emotes`, and members **lazily** (`$ME` +
+    timeline senders). The member list fetches the rest from `/members` on open; a DM's partner avatar falls
+    back to the room's heroes when their member event isn't stored. Extensions: to-device, E2EE, account
+    data, receipts, typing.
+  - The SDK turns each Sliding Sync response into the same shape as a classic one before running event
+    handlers, so `events.rs` and everything downstream is shared. Room-list changes, which classic sync reads
+    from the whole response, are rebuilt from the SDK's room-update broadcast plus a global account-data
+    handler (`room_list_watch::SyncTap`).
+  - The position is persisted after every response (`share_pos`), so a relaunch or a push wake resumes the
+    connection rather than starting it over. `M_UNKNOWN_POS` (the server forgot the connection) starts a new
+    one at once, without backoff; the events it re-sends from before the reset don't notify, by the same gate
+    as the startup catch-up (`events::note_sync_restarted_from_scratch`).
+  - The store records which protocol the warm loop last used (`tel.quark.sync_protocol` custom value). A push
+    wake syncs with that protocol — a cold wake has no config or `/versions` to decide with, and a classic
+    wake from the classic token a Sliding Sync session left behind would replay everything since.
+  - Known gap: Synapse's Sliding Sync has no presence, so other users' presence does not update live under
+    Sliding Sync.
 - [x] E2EE: Megolm via Vodozemac, cross-signing, key backup (SSSS)
 - [x] Device verification: SAS emoji (to-device; QR is not built — matrix-sdk's `qrcode` feature is off,
       so requests are accepted advertising `m.sas.v1` only)
@@ -1958,7 +1985,7 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
       The indicator follows the open room, clearing when none is open, and
       names are display names: "A is typing…", "A and B are typing…",
       "A, B and C are typing…", "A, B and N others are typing…".
-- [x] Presence (when homeserver enables it)
+- [x] Presence (when homeserver enables it; classic sync only — see *Core Protocol*)
 - [x] Authenticated media (MSC3916)
 - [x] Room summary previews (MSC3266)
 
@@ -2899,6 +2926,11 @@ send_key_behavior = "auto"    # auto | enter | newline — what the Enter key do
 
 [sync]
 timeline_limit = 50           # initial messages to load per room
+mode = "auto"                 # auto | sliding | classic — sync protocol (see Core Protocol)
+                              #   auto:    Sliding Sync (MSC4186) if /versions advertises it
+                              #   sliding: Sliding Sync even when not advertised
+                              #   classic: always the v3 /sync long-poll
+                              # Also `:set sync_mode=…` and Settings → General → Sync.
 
 [media]
 auto_load_images = true

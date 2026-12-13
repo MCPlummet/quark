@@ -334,3 +334,88 @@ mod tests {
         assert!(CONNECTION_ID.len() <= 16);
     }
 }
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::matrix::test_support::{own_join, sliding_rooms, space_child, state_event, TestHomeserver, ME};
+    use futures_util::StreamExt;
+    use matrix_sdk::ruma::RoomId;
+    use serde_json::json;
+
+    async fn one_response(sliding: &SlidingSync) {
+        let stream = sliding.sync();
+        futures_util::pin_mut!(stream);
+        stream.next().await.expect("a response").expect("the response is handled");
+    }
+
+    #[tokio::test]
+    async fn a_response_fills_the_store_with_the_requested_state() {
+        let hs = TestHomeserver::new().await;
+        let (room, child) = ("!ss-store:example.org", "!ss-store-child:example.org");
+        let name = state_event("m.room.name", "", ME, json!({ "name": "Sliding" }));
+        let _ss = hs
+            .mount_sliding_sync(sliding_rooms("pos-1", &[(room, vec![own_join(), name, space_child(child)])], vec![]))
+            .await;
+
+        let sliding = build(&hs.client, Version::Unstable, Purpose::Warm).await.unwrap();
+        one_response(&sliding).await;
+
+        let stored = hs.client.get_room(&RoomId::parse(room).unwrap()).expect("the room is stored");
+        assert_eq!(stored.name().as_deref(), Some("Sliding"));
+        assert!(
+            stored.get_state_event(StateEventType::SpaceChild, child).await.unwrap().is_some(),
+            "space children reach the store"
+        );
+
+        let requests = hs.sliding_sync_requests().await;
+        let (_, body) = requests.first().expect("a sliding sync request");
+        assert_eq!(body["conn_id"], CONNECTION_ID);
+        let list = &body["lists"][LIST_NAME];
+        assert_eq!(list["timeline_limit"], TIMELINE_LIMIT);
+        assert_eq!(list["ranges"], json!([[0, 49]]));
+        let required: Vec<(String, String)> = serde_json::from_value(list["required_state"].clone()).unwrap();
+        assert!(required.contains(&("m.space.child".to_owned(), "*".to_owned())));
+        assert!(required.contains(&("m.room.member".to_owned(), "$LAZY".to_owned())));
+        for extension in ["to_device", "e2ee", "account_data", "receipts", "typing"] {
+            assert_eq!(body["extensions"][extension]["enabled"], true, "{extension} is on");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_resumes_the_position_the_last_one_stored() {
+        let hs = TestHomeserver::new().await;
+        let room = "!ss-resume:example.org";
+        let first = hs.mount_sliding_sync(sliding_rooms("pos-resume-1", &[(room, vec![own_join()])], vec![])).await;
+        let warm = build(&hs.client, Version::Unstable, Purpose::Warm).await.unwrap();
+        one_response(&warm).await;
+        drop(first);
+
+        // A push wake (or the next launch) builds its own connection object.
+        let _second = hs.mount_sliding_sync(sliding_rooms("pos-resume-2", &[], vec![])).await;
+        let wake = build(&hs.client, Version::Unstable, Purpose::Wake).await.unwrap();
+        one_response(&wake).await;
+
+        let requests = hs.sliding_sync_requests().await;
+        assert_eq!(requests.len(), 2);
+        let (first_request, first_body) = &requests[0];
+        let (second_request, second_body) = &requests[1];
+        assert!(first_body.get("pos").is_none_or(|p| p.is_null()) && !first_request.url.query().unwrap_or("").contains("pos="));
+        let resumed = second_body["pos"].as_str().map(str::to_owned).or_else(|| {
+            second_request.url.query_pairs().find(|(k, _)| k == "pos").map(|(_, v)| v.into_owned())
+        });
+        assert_eq!(resumed.as_deref(), Some("pos-resume-1"));
+        // A wake answers at once rather than long-polling.
+        assert!(!second_request.url.query().unwrap_or("").contains("timeout="));
+    }
+
+    #[tokio::test]
+    async fn the_recorded_protocol_survives_in_the_store() {
+        let hs = TestHomeserver::new().await;
+        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Classic));
+        record_protocol(&hs.client, &Protocol::Sliding(Version::Stable)).await;
+        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Sliding(Version::Stable)));
+        record_protocol(&hs.client, &Protocol::Classic).await;
+        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Classic));
+    }
+}

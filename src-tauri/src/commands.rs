@@ -3167,16 +3167,25 @@ pub async fn set_app_config(
     let path = config_path_in(&paths.config_dir);
     // Saved and swapped under the lock, like `set_user_color_override`, so the
     // file and the state can't end up holding different writes.
-    let mut guard = config_state.lock().map_err(|_| "App config lock poisoned")?;
-    let next = apply_whole_config(&guard, config);
-    save_app_config_to(&path, &next)?;
-    let new_cache_mb = next.media.cache_size_mb;
-    let devtools = next.debug.devtools;
-    *guard = next;
-    drop(guard);
+    let (new_cache_mb, devtools, sync_mode_changed) = {
+        let mut guard = config_state.lock().map_err(|_| "App config lock poisoned")?;
+        let next = apply_whole_config(&guard, config);
+        save_app_config_to(&path, &next)?;
+        let changes = (next.media.cache_size_mb, next.debug.devtools, guard.sync.mode != next.sync.mode);
+        *guard = next;
+        changes
+    };
     // Sync MediaCache size limit in case it changed.
     let _ = cache_state.0.set_max_size_mb(new_cache_mb);
     crate::devtools::apply(&app, devtools);
+    // The loop picks its protocol when it starts, so a new `[sync] mode` takes
+    // effect by restarting it. Does nothing when no loop is running (logged
+    // out): the next one reads the new mode anyway.
+    if sync_mode_changed {
+        if let Err(e) = crate::matrix::client::restart_sync(app.clone()).await {
+            tracing::warn!("Could not restart sync for the new sync mode: {e}");
+        }
+    }
     Ok(())
 }
 

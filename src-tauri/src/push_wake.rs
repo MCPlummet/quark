@@ -2446,4 +2446,25 @@ mod tests {
         let content = raw.get_field::<serde_json::Value>("content").unwrap().unwrap();
         assert_eq!(content, serde_json::json!({}), "the stored child is the removal, not the old live event");
     }
+
+    /// A session whose warm loop syncs with Sliding Sync must be woken on the
+    /// same connection: a classic `/sync` from the long-stale classic token
+    /// would replay everything since the switch.
+    #[tokio::test]
+    async fn a_push_wake_syncs_with_the_protocol_the_session_recorded() {
+        use crate::matrix::sliding::{record_protocol, Protocol};
+        use crate::matrix::test_support::{own_join, sliding_rooms, TestHomeserver};
+
+        let hs = TestHomeserver::new().await;
+        record_protocol(&hs.client, &Protocol::Sliding(matrix_sdk::sliding_sync::Version::Unstable)).await;
+        let room = "!wake-sliding:example.org";
+        let _ss = hs.mount_sliding_sync(sliding_rooms("wake-ss-1", &[(room, vec![own_join()])], vec![])).await;
+
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        wake_sync(&hs.client, crate::notifications::NotificationConfig::default(), out).await.unwrap();
+
+        assert_eq!(hs.sliding_sync_requests().await.len(), 1);
+        assert_eq!(hs.requests_to("/v3/sync").await, 0, "no classic sync");
+        assert!(hs.client.get_room(&matrix_sdk::ruma::RoomId::parse(room).unwrap()).is_some());
+    }
 }

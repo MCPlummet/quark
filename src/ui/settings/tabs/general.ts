@@ -120,6 +120,21 @@ export const generalTab: SettingsTab = {
       (v) => { draft = { ...draft, sync: { ...draft.sync, timeline_limit: v } }; },
     ));
 
+    section.appendChild(controls.selectRow(
+      "Sync protocol",
+      draft.sync.mode ?? "auto",
+      [
+        ["auto", "Automatic (Sliding Sync if the server supports it)"],
+        ["sliding", "Sliding Sync (MSC4186)"],
+        ["classic", "Classic /sync"],
+      ],
+      (v) => {
+        if (v === "auto" || v === "sliding" || v === "classic") {
+          draft = { ...draft, sync: { ...draft.sync, mode: v } };
+        }
+      },
+    ));
+
     section.appendChild(controls.sectionTitle("Read receipts"));
 
     section.appendChild(controls.checkbox(
