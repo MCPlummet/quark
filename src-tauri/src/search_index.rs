@@ -93,6 +93,12 @@ mod imp {
     pub struct SearchIndex {
         conn: Mutex<Connection>,
         path: PathBuf,
+        /// Rooms whose stored event cache has been copied into this index by
+        /// tier-2 search (#189). From then on sync and back-pagination keep the
+        /// index a superset of the cache, so a zero-hit index search is the
+        /// answer and the cache need not be walked again. In memory only: after
+        /// a restart, the first zero-hit search walks the cache once more.
+        seeded_from_cache: Mutex<std::collections::HashSet<String>>,
     }
 
     impl SearchIndex {
@@ -116,7 +122,11 @@ mod imp {
                 return Err("search index key mismatch".to_string());
             }
 
-            let idx = Self { conn: Mutex::new(conn), path: db_path.to_path_buf() };
+            let idx = Self {
+                conn: Mutex::new(conn),
+                path: db_path.to_path_buf(),
+                seeded_from_cache: Mutex::new(Default::default()),
+            };
             idx.init_schema()?;
             Ok(idx)
         }
@@ -295,9 +305,25 @@ mod imp {
             Ok(v.map(|n| n.max(0) as u64))
         }
 
+        /// Record that `room_id`'s stored event cache has been copied in.
+        pub fn mark_seeded_from_cache(&self, room_id: &str) {
+            if let Ok(mut seeded) = self.seeded_from_cache.lock() {
+                seeded.insert(room_id.to_owned());
+            }
+        }
+
+        /// Whether `room_id`'s stored event cache has been copied in since this
+        /// index was opened (or last cleared).
+        pub fn is_seeded_from_cache(&self, room_id: &str) -> bool {
+            self.seeded_from_cache.lock().is_ok_and(|seeded| seeded.contains(room_id))
+        }
+
         /// Wipe the entire index (all rooms). Used by "clear search cache".
         pub fn clear(&self) -> Result<(), String> {
             let conn = self.conn.lock().map_err(|_| "index lock poisoned")?;
+            if let Ok(mut seeded) = self.seeded_from_cache.lock() {
+                seeded.clear();
+            }
             conn.execute_batch("DELETE FROM messages; DELETE FROM rooms;")
                 .map_err(|e| format!("clear index: {e}"))
         }
@@ -350,6 +376,10 @@ mod imp {
         }
         pub fn is_indexed_to_start(&self, room_id: &str) -> Result<bool, String> {
             Ok(false)
+        }
+        pub fn mark_seeded_from_cache(&self, room_id: &str) {}
+        pub fn is_seeded_from_cache(&self, room_id: &str) -> bool {
+            false
         }
         pub fn room_total(&self, room_id: &str) -> Result<Option<u64>, String> {
             Ok(None)
