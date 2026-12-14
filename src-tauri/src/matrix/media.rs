@@ -551,9 +551,9 @@ where
 /// on a side task that the caller aborts once the upload resolves.
 fn spawn_progress_pump<S, F>(mut progress: S, on_progress: F) -> tokio::task::JoinHandle<()>
 where
-    // Generic over the stream rather than naming eyeball's `Subscriber`: it
-    // reaches us only through matrix-sdk, and both upload builders hand back a
-    // different concrete type.
+    // Generic over the stream rather than naming eyeball's `Subscriber`, so a
+    // test can feed it any stream; callers pass `SharedObservable::subscribe()`
+    // on the observable they hand to `upload_bytes`.
     S: futures_util::Stream<Item = matrix_sdk::TransmissionProgress> + Unpin + Send + 'static,
     F: Fn(u64, u64) + Send + 'static,
 {
@@ -755,6 +755,42 @@ mod tests {
                 upload.headers.get("content-type").and_then(|v| v.to_str().ok()),
                 Some("application/octet-stream"),
             );
+        }
+
+        /// The ciphertext that went over the wire decrypts, with the keys in
+        /// the returned `EncryptedFile`, back to the plaintext, and its SHA-256
+        /// is the hash the file advertises.
+        #[tokio::test]
+        async fn encrypted_upload_round_trips_with_the_returned_keys() {
+            use matrix_sdk::ruma::events::room::{EncryptedFileHash, EncryptedFileHashAlgorithm};
+            use matrix_sdk_base::crypto::{AttachmentDecryptor, MediaEncryptionInfo};
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({})).await;
+            mount_upload(&hs, uploaded()).await;
+
+            let plaintext: Vec<u8> = (0..4096u32).map(|n| (n % 251) as u8).collect();
+            let file = upload_encrypted_bytes(&hs.client, plaintext.clone(), Default::default())
+                .await
+                .expect("encrypted upload");
+            let requests = hs.server.received_requests().await.unwrap_or_default();
+            let body = requests.iter().find(|r| r.url.path() == UPLOAD).expect("upload request").body.clone();
+
+            let Some(EncryptedFileHash::Sha256(advertised)) = file.hashes.get(&EncryptedFileHashAlgorithm::Sha256)
+            else {
+                panic!("no sha256 hash on the EncryptedFile");
+            };
+            let digest: [u8; 32] = Sha256::digest(&body).into();
+            assert_eq!(advertised.as_bytes(), &digest[..]);
+
+            let mut cursor = std::io::Cursor::new(body);
+            let mut decryptor = AttachmentDecryptor::new(&mut cursor, MediaEncryptionInfo::from(file))
+                .expect("decryptor");
+            let mut decrypted = Vec::new();
+            decryptor.read_to_end(&mut decrypted).expect("decrypt (verifies the hash too)");
+            assert_eq!(decrypted, plaintext);
         }
 
         /// Without the SDK's pre-check, the server's own 413 still reaches the
