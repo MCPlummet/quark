@@ -13,21 +13,9 @@ import {
   _seenReactionEventIds,
   _toReactionChips,
   _emojiImageCache,
+  _refreshReactionChips,
   resolveEmojiThumbnail,
 } from "./context.js";
-
-/**
- * Redraw `eventId`'s reaction chips from the current timeline state, in the
- * timeline and the thread panel. Used once a custom emoji's image arrives.
- */
-function _refreshReactionChips(eventId: string): void {
-  const event = AppState.get("currentTimeline").find((e) => e.event_id === eventId);
-  if (!event) return;
-  const groups = _toReactionChips(event.reactions ?? []);
-  const { timeline, threadView } = getComponents();
-  timeline.updateMessageReactions(eventId, groups);
-  threadView?.updateMessageReactions(eventId, groups);
-}
 
 /**
  * A reaction keyed by a custom emoji (an mxc:// URI) whose image is not yet

@@ -386,7 +386,7 @@ export async function selectRoom(
     // streams in. Without this, revisited rooms showed text instantly but images
     // lagged a second behind.
     _downloadMessageImages(cachedTimeline.events, timeline);
-    void _downloadReactionEmoji(cachedTimeline.events, timeline);
+    void _downloadReactionEmoji(cachedTimeline.events);
     _downloadInlineEmoji(timeline);
   }
   // The indicator was painted for the incoming room when currentRoomId changed,
@@ -442,7 +442,7 @@ export async function selectRoom(
     // them here lets images load in parallel with the member round-trip below
     // instead of waiting for it.
     _downloadMessageImages(events, timeline);
-    void _downloadReactionEmoji(events, timeline);
+    void _downloadReactionEmoji(events);
     _downloadInlineEmoji(timeline);
 
     // Members arrive asynchronously — update display names and avatars when ready
@@ -618,7 +618,7 @@ async function loadMoreMessages(): Promise<void> {
 
       _downloadMessageImages(events, timeline);
       _downloadInlineEmoji(timeline);
-      void _downloadReactionEmoji(events, timeline);
+      void _downloadReactionEmoji(events);
       // Download avatars for senders not yet cached (e.g., older messages
       // from users whose avatars weren't in the initial timeline page).
       const seenSenders = new Set<string>();
@@ -678,7 +678,7 @@ async function loadMoreMessagesForward(): Promise<void> {
 
       _downloadMessageImages(page.events, timeline);
       _downloadInlineEmoji(timeline);
-      void _downloadReactionEmoji(page.events, timeline);
+      void _downloadReactionEmoji(page.events);
       const seenSenders = new Set<string>();
       for (const e of page.events) {
         if (!seenSenders.has(e.sender)) {
@@ -850,7 +850,7 @@ function _renderContextPage(
 
   _downloadMessageImages(ctx.events, timeline);
   _downloadInlineEmoji(timeline);
-  void _downloadReactionEmoji(ctx.events, timeline);
+  void _downloadReactionEmoji(ctx.events);
   const seenSenders = new Set<string>();
   for (const e of ctx.events) {
     if (!seenSenders.has(e.sender)) {
@@ -930,7 +930,7 @@ export async function jumpToLatest(): Promise<void> {
 
     _downloadMessageImages(page.events, timeline);
     _downloadInlineEmoji(timeline);
-    void _downloadReactionEmoji(page.events, timeline);
+    void _downloadReactionEmoji(page.events);
   } catch (err) {
     showError(`Failed to load latest messages: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1031,7 +1031,7 @@ export async function reloadCurrentRoomTimeline(): Promise<void> {
 
   _downloadMessageImages(events, timeline);
   _downloadInlineEmoji(timeline);
-  void _downloadReactionEmoji(events, timeline);
+  void _downloadReactionEmoji(events);
 }
 
 /**

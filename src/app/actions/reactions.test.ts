@@ -13,7 +13,7 @@ vi.mock("../../ipc/index.js", () => ({
 }));
 
 import { applyIncomingReaction } from "./reactions.js";
-import { setComponents, _emojiImageCache, _seenReactionEventIds, _resetEmojiThumbnailsInFlight } from "./context.js";
+import { setComponents, _emojiImageCache, _seenReactionEventIds, _resetEmojiThumbnailsInFlight, _downloadReactionEmoji } from "./context.js";
 import { AppState } from "../state.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -69,5 +69,34 @@ describe("applyIncomingReaction", () => {
     await flush();
     expect(getThumbnail).not.toHaveBeenCalled();
     expect(timelineUpdates).toHaveLength(1);
+  });
+});
+
+describe("applyIncomingReaction — failed download", () => {
+  it("does not redraw when the emoji image cannot be fetched", async () => {
+    getThumbnail.mockRejectedValueOnce(new Error("404"));
+    applyIncomingReaction("$m:x", "@b:x", "mxc://x/gone", "$r1:x");
+    expect(timelineUpdates).toHaveLength(1);
+    await flush();
+    expect(getThumbnail).toHaveBeenCalledTimes(1);
+    expect(timelineUpdates).toHaveLength(1);
+    expect(threadUpdates).toHaveLength(1);
+  });
+});
+
+describe("_downloadReactionEmoji", () => {
+  it("redraws from current state, not the room-load snapshot", async () => {
+    const snapshot = [{ ...event("$m:x"), reactions: [{ key: "mxc://x/blob", count: 1, senders: ["@a:x"], own: false, own_event_id: null }] }];
+    AppState.set("currentTimeline", snapshot);
+    void _downloadReactionEmoji(snapshot);
+    // A live reaction lands while the image is downloading (state only, as
+    // applyIncomingReaction leaves it once the bare-key chip is drawn).
+    AppState.set("currentTimeline", [{ ...snapshot[0], reactions: [{ ...snapshot[0].reactions[0], count: 2, senders: ["@a:x", "@b:x"] }] }]);
+    await flush();
+
+    const last = timelineUpdates[timelineUpdates.length - 1];
+    expect(last[0]).toBe("$m:x");
+    expect(last[1][0]).toMatchObject({ key: "mxc://x/blob", count: 2, imageUrl: "data:image/png;base64,SU1H" });
+    expect(getThumbnail).toHaveBeenCalledTimes(1);
   });
 });
