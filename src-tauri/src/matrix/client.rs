@@ -436,8 +436,9 @@ pub async fn set_display_name(client: &Client, name: String) -> Result<(), Strin
 }
 
 /// Upload a new avatar image and set it as the account avatar. Returns the
-/// mxc:// URI (`Account::upload_avatar` performs both steps: `Media::upload`,
-/// then `set_avatar_url`).
+/// mxc:// URI. The two steps `Account::upload_avatar` would take, with the
+/// upload through `media::upload_bytes` so it works on a homeserver that does
+/// not advertise its size limit (#191).
 pub async fn set_avatar(
     client: &Client,
     data_base64: &str,
@@ -448,11 +449,15 @@ pub async fn set_avatar(
         .parse()
         .map_err(|e| format!("Invalid mime type {mime:?}: {e}"))?;
     let size = bytes.len();
-    let mxc = client
-        .account()
-        .upload_avatar(&content_type, bytes)
+    let mxc = crate::matrix::media::upload_bytes(client, &content_type, bytes, Default::default())
         .await
-        .map_err(|e| crate::matrix::media::map_upload_sdk_error("Failed to upload avatar", &e, size))?;
+        .map_err(|e| crate::matrix::media::map_upload_sdk_error("Failed to upload avatar", &e, size))?
+        .content_uri;
+    client
+        .account()
+        .set_avatar_url(Some(&mxc))
+        .await
+        .map_err(|e| format!("Failed to set avatar: {e}"))?;
     Ok(mxc.to_string())
 }
 

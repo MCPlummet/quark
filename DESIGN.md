@@ -2467,9 +2467,14 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
   own against `m.upload.size`, but since matrix-sdk 0.20 the SDK makes one before
   every upload (`Client::load_or_fetch_max_upload_size`: one `/media/config`
   request, then cached): a file over the advertised limit fails locally with the
-  SDK's `MediaTooLargeToUpload` before any bytes are sent, and so does every
-  upload to a server whose media config omits `m.upload.size`
-  (`FetchMaxUploadSizeFailed`).
+  SDK's `MediaTooLargeToUpload` before any bytes are sent, which gets the same
+  message as a 413. `m.upload.size` is optional, and the SDK fails the whole
+  upload when it cannot learn it (`FetchMaxUploadSizeFailed`: key omitted, or
+  `/media/config` / `/versions` failed), so every upload — plain, encrypted
+  (Quark encrypts the attachment itself and uploads the ciphertext), avatars and
+  pack images — goes through `upload_bytes`, which asks for the limit first and,
+  when it is unknown, sends the upload request directly and lets the server's
+  own 413 decide (#191).
 - **Attachment progress.** Attaching is several phases the user cannot see —
   reading the picked file's bytes, handing them across IPC, then the upload
   itself — and on Android a multi-megabyte pick spends long enough in the first
