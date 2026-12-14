@@ -205,16 +205,14 @@ pub async fn get_timeline(
     Ok(TimelinePage { events, prev_batch })
 }
 
-/// Tier 2 — search the locally cached events for a room via the matrix-sdk
-/// event cache, decrypting in memory using the on-disk keys. No network
-/// round-trip. Returns matches oldest-first.
+/// Tier 2 — search the events the matrix-sdk event cache has stored on disk
+/// for a room (by sync and by earlier back-paginations). No network round-trip.
 ///
-/// It sees only what the event cache holds *in memory*, which since matrix-sdk
-/// 0.20 is not everything sync has stored: the cache loads a room lazily, the
-/// last chunk first (`load_last_chunk`), and shrinks back to it once its
-/// subscribers are gone, so older stored events are reached only by paginating.
-/// Unless the search index answers first, this tier therefore searches the
-/// room's most recent chunk (#189).
+/// Reads the store directly (`for_each_stored_event`) rather than the event
+/// cache's in-memory view: since matrix-sdk 0.20 that view is loaded lazily,
+/// the last chunk first, and holds at most one chunk (≤128 events) unless
+/// something paginates it, so older stored events were invisible here (#189).
+/// The walk is bounded by `STORED_EVENT_BUDGET`. Returns matches oldest-first.
 pub async fn search_room_cache(
     client: &Client,
     room_id: &str,
@@ -235,37 +233,32 @@ pub async fn search_room_cache(
     }
 
     let room_id_parsed = RoomId::parse(room_id).map_err(|e| format!("Invalid room ID: {e}"))?;
-    let room = client
-        .get_room(&room_id_parsed)
-        .ok_or_else(|| format!("Room {} not found", room_id_parsed))?;
-
-    let (room_cache, _drop_handles) = room_event_cache(&room).await?;
-    let (events, _updates) = room_cache
-        .subscribe()
-        .await
-        .map_err(|e| format!("Event cache read failed: {e}"))?;
+    if client.get_room(&room_id_parsed).is_none() {
+        return Err(format!("Room {} not found", room_id_parsed));
+    }
 
     let mut out: Vec<TimelineEvent> = Vec::new();
     let mut to_index: Vec<crate::search_index::IndexedMessage> = Vec::new();
-    for cached in events {
-        if let Ok(any) = cached.raw().deserialize() {
-            if let Some(te) = convert_sync_timeline_event(any) {
-                if index.is_some() && te.msg_type != "m.room.encrypted" {
-                    to_index.push(crate::search_index::IndexedMessage {
-                        event_id: te.event_id.clone(),
-                        sender: te.sender.clone(),
-                        timestamp: te.timestamp,
-                        body: te.body.clone(),
-                        formatted_body: te.formatted_body.clone(),
-                        msg_type: te.msg_type.clone(),
-                    });
-                }
-                if event_matches(&te, &q) {
-                    out.push(te);
-                }
-            }
+    for_each_stored_event(client, &room_id_parsed, STORED_EVENT_BUDGET, |cached| {
+        let Ok(any) = cached.raw().deserialize() else { return };
+        let Some(te) = convert_sync_timeline_event(any) else { return };
+        if index.is_some() && te.msg_type != "m.room.encrypted" {
+            to_index.push(crate::search_index::IndexedMessage {
+                event_id: te.event_id.clone(),
+                sender: te.sender.clone(),
+                timestamp: te.timestamp,
+                body: te.body.clone(),
+                formatted_body: te.formatted_body.clone(),
+                msg_type: te.msg_type.clone(),
+            });
         }
-    }
+        if event_matches(&te, &q) {
+            out.push(te);
+        }
+    })
+    .await?;
+    // The walk visits chunks newest-first; hand the matches back in time order.
+    out.sort_by_key(|te| te.timestamp);
     // Seed the index with what the cache held, so the next tier-2 search of this
     // room is served from the index without a deserialize pass.
     if let Some(idx) = index {
@@ -292,28 +285,24 @@ pub struct RoomCacheDiagnostics {
     newest_ts: Option<u64>,
 }
 
-/// Build a [`RoomCacheDiagnostics`] snapshot for a single room. Reads the same
-/// cached events `search_room_cache` does and measures their footprint.
+/// Build a [`RoomCacheDiagnostics`] snapshot for a single room. Walks the same
+/// stored events `search_room_cache` does (all of them, up to
+/// `STORED_EVENT_BUDGET`) and measures their footprint.
 pub async fn room_cache_diagnostics(
     client: &Client,
     room_id: &str,
 ) -> Result<RoomCacheDiagnostics, String> {
     let room_id = RoomId::parse(room_id).map_err(|e| format!("Invalid room ID: {e}"))?;
-    let room = client
-        .get_room(&room_id)
-        .ok_or_else(|| format!("Room {} not found", room_id))?;
+    if client.get_room(&room_id).is_none() {
+        return Err(format!("Room {} not found", room_id));
+    }
 
-    let (room_cache, _drop_handles) = room_event_cache(&room).await?;
-    let (events, _updates) = room_cache
-        .subscribe()
-        .await
-        .map_err(|e| format!("Event cache read failed: {e}"))?;
-
-    let cached_events = events.len();
+    let mut cached_events = 0usize;
     let mut estimated_bytes = 0u64;
     let mut oldest_ts: Option<u64> = None;
     let mut newest_ts: Option<u64> = None;
-    for cached in events {
+    for_each_stored_event(client, &room_id, STORED_EVENT_BUDGET, |cached| {
+        cached_events += 1;
         estimated_bytes += cached.raw().json().get().len() as u64;
         if let Ok(any) = cached.raw().deserialize() {
             if let Some(te) = convert_sync_timeline_event(any) {
@@ -321,7 +310,8 @@ pub async fn room_cache_diagnostics(
                 newest_ts = Some(newest_ts.map_or(te.timestamp, |n| n.max(te.timestamp)));
             }
         }
-    }
+    })
+    .await?;
 
     Ok(RoomCacheDiagnostics {
         cached_events,
@@ -401,6 +391,67 @@ fn index_msg_to_event(m: crate::search_index::IndexedMessage) -> TimelineEvent {
         media_thumbnail_encryption_info: None,
         reactions: Vec::new(),
     }
+}
+
+/// How many stored events `for_each_stored_event` visits for tier-2 search and
+/// the cache diagnostics before giving up on older ones: a few hundred chunks,
+/// enough for any room's on-disk history in practice while bounding the
+/// deserialize pass on a huge one.
+const STORED_EVENT_BUDGET: usize = 50_000;
+
+/// Visit the events the event cache has persisted for `room_id`'s timeline,
+/// newest chunk first (events within a chunk in stored order), until the first
+/// stored chunk or until `budget` events have been visited. Storage only: gaps
+/// are skipped, never filled from the network. Returns whether the walk reached
+/// the first stored chunk.
+///
+/// matrix-sdk 0.20 exposes no storage-only back-pagination — `RoomPagination`
+/// falls through to the network at a gap — so this reads the store's linked
+/// chunk directly, the way the SDK itself loads it (`load_last_chunk`, then
+/// `load_previous_chunk`). The store lock is taken per chunk, so sync is never
+/// held up for the whole walk; a lock left dirty by another process is read
+/// as-is and left dirty for the SDK to handle (#189).
+async fn for_each_stored_event(
+    client: &Client,
+    room_id: &RoomId,
+    budget: usize,
+    mut visit: impl FnMut(&matrix_sdk_base::event_cache::Event),
+) -> Result<bool, String> {
+    use matrix_sdk::linked_chunk::{ChunkContent, LinkedChunkId};
+    use matrix_sdk_base::cross_process_lock::MappedCrossProcessLockState;
+
+    let store = client.event_cache_store();
+    let chunk_id = LinkedChunkId::Room(room_id);
+    let lock_err = |e: &dyn std::fmt::Display| format!("Event cache store unavailable: {e}");
+    let read_err = |e: &dyn std::fmt::Display| format!("Event cache read failed: {e}");
+
+    let mut chunk = {
+        let (MappedCrossProcessLockState::Clean(guard) | MappedCrossProcessLockState::Dirty(guard)) =
+            store.lock().await.map_err(|e| lock_err(&e))?;
+        guard.load_last_chunk(chunk_id).await.map_err(|e| read_err(&e))?.0
+    };
+    let mut visited = 0usize;
+    while let Some(current) = chunk {
+        if let ChunkContent::Items(events) = &current.content {
+            for event in events {
+                if visited >= budget {
+                    return Ok(false);
+                }
+                visit(event);
+                visited += 1;
+            }
+        }
+        let Some(_) = current.previous else { return Ok(true) };
+        chunk = {
+            let (MappedCrossProcessLockState::Clean(guard) | MappedCrossProcessLockState::Dirty(guard)) =
+                store.lock().await.map_err(|e| lock_err(&e))?;
+            guard
+                .load_previous_chunk(chunk_id, current.identifier)
+                .await
+                .map_err(|e| read_err(&e))?
+        };
+    }
+    Ok(true)
 }
 
 /// The event cache's view of one room. The handles keep the cache's background
@@ -2849,5 +2900,109 @@ mod tests {
         })));
         assert!(!te.is_edit);
         assert_eq!(te.relates_to_event_id, None);
+    }
+
+    // ── Tier-2 search / cache diagnostics over every stored chunk (#189) ─────
+
+    mod stored_chunks {
+        use super::super::*;
+        use crate::matrix::test_support::{joined_rooms, own_join, TestHomeserver, ME};
+        use matrix_sdk::linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update};
+        use matrix_sdk_base::event_cache::{Event, Gap};
+        use serde_json::json;
+
+        fn message(n: u64, body: &str) -> Event {
+            let raw = Raw::new(&json!({
+                "type": "m.room.message",
+                "event_id": format!("$stored-{n}"),
+                "sender": ME,
+                "origin_server_ts": 1_700_000_000_000u64 + n,
+                "content": { "msgtype": "m.text", "body": body },
+            }))
+            .expect("serialize")
+            .cast_unchecked();
+            Event::from_plaintext(raw)
+        }
+
+        /// Store `room`'s timeline as three chunks, oldest first: items
+        /// (`$stored-0..2`), a gap, items (`$stored-3..5`) — the shape sync
+        /// plus an earlier back-pagination leave on disk.
+        async fn store_chunks(hs: &TestHomeserver, room: &RoomId) {
+            let (c0, gap, c2) = (ChunkIdentifier::new(0), ChunkIdentifier::new(1), ChunkIdentifier::new(2));
+            let updates = vec![
+                // Replace whatever the join's sync left there.
+                Update::Clear,
+                Update::NewItemsChunk { previous: None, new: c0, next: None },
+                Update::PushItems {
+                    at: Position::new(c0, 0),
+                    items: vec![message(0, "needle the oldest"), message(1, "hay"), message(2, "hay")],
+                },
+                Update::NewGapChunk { previous: Some(c0), new: gap, next: None, gap: Gap { token: "t".into() } },
+                Update::NewItemsChunk { previous: Some(gap), new: c2, next: None },
+                Update::PushItems {
+                    at: Position::new(c2, 0),
+                    items: vec![message(3, "hay"), message(4, "needle the newest"), message(5, "hay")],
+                },
+            ];
+            let guard = hs.client.event_cache_store().lock().await.expect("lock store");
+            let (matrix_sdk_base::cross_process_lock::MappedCrossProcessLockState::Clean(guard)
+            | matrix_sdk_base::cross_process_lock::MappedCrossProcessLockState::Dirty(guard)) = guard;
+            guard
+                .handle_linked_chunk_updates(LinkedChunkId::Room(room), updates)
+                .await
+                .expect("store chunks");
+        }
+
+        async fn room_with_chunks(room: &str) -> TestHomeserver {
+            let hs = TestHomeserver::new().await;
+            hs.sync(joined_rooms(&[(room, vec![own_join()])])).await;
+            store_chunks(&hs, &RoomId::parse(room).expect("room ID")).await;
+            hs
+        }
+
+        #[tokio::test]
+        async fn search_reaches_past_the_last_chunk() {
+            let hs = room_with_chunks("!chunks-search:example.org").await;
+            let hits = search_room_cache(&hs.client, "!chunks-search:example.org", "needle", None)
+                .await
+                .expect("search");
+            let ids: Vec<_> = hits.iter().map(|e| e.event_id.as_str()).collect();
+            assert_eq!(ids, ["$stored-0", "$stored-4"], "oldest-first, across chunks");
+        }
+
+        #[tokio::test]
+        async fn diagnostics_count_every_stored_chunk() {
+            let hs = room_with_chunks("!chunks-diag:example.org").await;
+            let d = room_cache_diagnostics(&hs.client, "!chunks-diag:example.org")
+                .await
+                .expect("diagnostics");
+            assert_eq!(d.cached_events, 6);
+            assert_eq!(d.oldest_ts, Some(1_700_000_000_000));
+            assert_eq!(d.newest_ts, Some(1_700_000_000_005));
+        }
+
+        #[tokio::test]
+        async fn walk_stops_at_the_budget() {
+            let hs = room_with_chunks("!chunks-budget:example.org").await;
+            let room = RoomId::parse("!chunks-budget:example.org").expect("room ID");
+            let mut seen = Vec::new();
+            let reached_start = for_each_stored_event(&hs.client, &room, 4, |e| {
+                seen.push(e.event_id().map(|id| id.to_string()).unwrap_or_default())
+            })
+            .await
+            .expect("walk");
+            assert!(!reached_start);
+            // Newest chunk first, then into the older one past the gap.
+            assert_eq!(seen, ["$stored-3", "$stored-4", "$stored-5", "$stored-0"]);
+        }
+
+        #[tokio::test]
+        async fn walk_of_an_empty_room_reaches_the_start() {
+            let hs = TestHomeserver::new().await;
+            let room = RoomId::parse("!chunks-empty:example.org").expect("room ID");
+            let mut n = 0;
+            assert!(for_each_stored_event(&hs.client, &room, 10, |_| n += 1).await.expect("walk"));
+            assert_eq!(n, 0);
+        }
     }
 }

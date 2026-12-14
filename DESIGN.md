@@ -1868,7 +1868,7 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
 - [x] Per-room display name (`:myroomnick`)
 - [x] Reordering rooms within a space (`m.space.child` `order`, minimal writes)
 - [x] Room directory & federated room search
-- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else the matrix-sdk event cache, offline — since 0.20 only the cache's in-memory chunk, i.e. the room's most recent events, #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
+- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else every event the matrix-sdk event cache has stored on disk for the room, read straight from the store chunk by chunk, newest first, up to 50 000 events, offline; the debug viewer's per-room cache stats count the same walk, #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
 - [x] Spaces: hierarchy display, space-scoped room lists, restricted joins
 - [x] Room-list tabs: built-in and custom, filtered, grouped and sorted; synced as account data
 - [x] Room tags (`m.tag`): favourite, low priority, user tags
