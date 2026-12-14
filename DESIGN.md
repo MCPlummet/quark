@@ -1837,11 +1837,15 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
     (stable flag preferred); `sliding` forces it, on the unstable endpoint if nothing is advertised. If
     `/versions` can't be read at launch, the session keeps the protocol it last used. Until Sliding Sync has
     worked once in a run, a 404/405/`M_UNRECOGNIZED` drops the loop back to classic sync for that run, and so
-    (under `auto` only) do three server errors in a row.
+    (under `auto` only) do three refusals in a row — a 4xx error from the homeserver itself, or a response
+    that can't be parsed. 5xx, 429 and a proxy's non-JSON error page are a server that is down or busy, not one
+    that lacks Sliding Sync, and only back off.
   - Both protocols sit behind one `SyncSession` (`matrix/sync/`): `open` with a protocol and a purpose (the
     warm loop, which long-polls, or a push wake, which never does), then `next` for each response. The warm
     loop (`sync::run_warm`) and a push wake drive the same session type; backoff, fallback and how often to
-    retry are theirs.
+    retry are theirs. The warm loop's classic requests are at least a second apart, as the SDK's own sync loop
+    had them; it tells the frontend the connection is lost (`quark://sync/connected`) after two failures in a
+    row, not one, so a single dropped poll — the first after waking from sleep — shows no toast.
   - The Sliding Sync connection (`matrix/sync/sliding.rs`, ID `quark`) has one list, `all_rooms`: every joined
     and invited room, spaces included, sorted by recency and grown 50 rooms per request until it covers the
     account (growth steps are answered at once; the loop long-polls only after that). Each room carries 20
@@ -1863,7 +1867,10 @@ Shows the running app version, a "Quark on GitHub" link (opens in the system bro
     each room's latest events. The time of the last successful sync is kept in the store
     (`tel.quark.last_synced_ms`); re-sent events older than that were delivered then, so they don't notify
     (`events::raise_catch_up_floor`, the same gate as the startup catch-up; a push wake applies it to its own
-    collector). Newer ones were never delivered and notify as usual.
+    collector). Newer ones were never delivered and notify as usual. The SDK drops a forgotten connection's
+    position at once, so the start-over is also kept in the store (`tel.quark.restart_floor_ms`) until a
+    session syncs: a push wake that opens the new connection before the warm loop could still applies the
+    floor.
   - The store records which protocol the warm loop last synced with (`tel.quark.sync_protocol`), written after
     a session's first response. A push wake syncs with that protocol — a cold wake has no config or
     `/versions` to decide with, and a classic wake from the classic token a Sliding Sync session left behind

@@ -29,6 +29,11 @@
 //! was, for the party syncing to treat as its catch-up floor. Events after it
 //! are still news: they were never delivered.
 //!
+//! A start-over is remembered in the store ([`unfinished_restart`]) until a
+//! session syncs: the SDK drops a forgotten connection's position at once, so
+//! whoever opens the next session — a push wake in another process, say —
+//! starts over too, without seeing the error that said so.
+//!
 //! [`SyncTap`]: crate::matrix::room_list_watch::SyncTap
 
 pub mod classic;
@@ -180,6 +185,28 @@ pub async fn last_synced_ms(client: &Client) -> Option<u64> {
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
+/// Where in the state store [`unfinished_restart`] is kept.
+const RESTART_FLOOR_KEY: &[u8] = b"tel.quark.restart_floor_ms";
+
+/// The session is starting over: what it re-sends from before the last
+/// successful sync is catch-up, not news. Raises this process's catch-up floor
+/// and remembers it for whichever session syncs next. Returns the floor.
+pub async fn starting_over(client: &Client) -> Option<u64> {
+    let at = last_synced_ms(client).await?;
+    crate::events::raise_catch_up_floor(at);
+    if let Err(e) = client.state_store().set_custom_value(RESTART_FLOOR_KEY, at.to_string().into_bytes()).await {
+        warn!("Could not record the restart floor: {e}");
+    }
+    Some(at)
+}
+
+/// The catch-up floor of a start-over no session has synced since, if any. A
+/// session opened now starts over with it.
+pub async fn unfinished_restart(client: &Client) -> Option<u64> {
+    let bytes = client.state_store().get_custom_value(RESTART_FLOOR_KEY).await.ok().flatten()?;
+    std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
+
 async fn stamp_synced(client: &Client) {
     let now = now_ms().to_string();
     if let Err(e) = client.state_store().set_custom_value(LAST_SYNCED_KEY, now.into_bytes()).await {
@@ -198,9 +225,11 @@ pub enum SyncFailure {
     /// The server does not serve the protocol at all (404, 405,
     /// `M_UNRECOGNIZED`).
     Unsupported(String),
-    /// The server answered with an error.
+    /// The server answered, but not with what was asked: a request error (4xx)
+    /// or a response that cannot be read.
     Refused(String),
-    /// No answer from the server: offline, timed out, or a local failure.
+    /// No usable answer: offline, timed out, a server error (5xx) or rate
+    /// limit — the server restarting looks like this — or a local failure.
     Failed(String),
 }
 
@@ -219,12 +248,31 @@ impl SyncFailure {
             SyncFailure::Reset
         } else if sliding::is_unsupported(&error) {
             SyncFailure::Unsupported(error.to_string())
-        } else if error.as_client_api_error().is_some() {
+        } else if is_refusal(&error) {
             SyncFailure::Refused(error.to_string())
         } else {
             SyncFailure::Failed(error.to_string())
         }
     }
+}
+
+/// Whether the server itself answered a request it could not or would not
+/// serve, rather than being down, overloaded or behind a proxy that is.
+fn is_refusal(error: &matrix_sdk::Error) -> bool {
+    use matrix_sdk::ruma::api::error::{ErrorBody, FromHttpResponseError};
+    use matrix_sdk::HttpError;
+    if let Some(api) = error.as_client_api_error() {
+        let status = api.status_code;
+        // A gateway's HTML error page is not the homeserver speaking.
+        let from_the_server = !matches!(api.body, ErrorBody::NotJson { .. });
+        return status.is_client_error() && status.as_u16() != 429 && from_the_server;
+    }
+    matches!(
+        error,
+        matrix_sdk::Error::Http(http)
+            if matches!(http.as_ref(), HttpError::Api(api)
+                if matches!(api.as_ref(), FromHttpResponseError::Deserialization(_)))
+    )
 }
 
 enum Connection {
@@ -241,6 +289,8 @@ pub struct SyncSession {
     client: Client,
     connection: Connection,
     tap: SyncTap,
+    /// Whether a response has been handled; see [`unfinished_restart`].
+    synced: bool,
 }
 
 impl SyncSession {
@@ -259,7 +309,7 @@ impl SyncSession {
                 Connection::Sliding(sliding::build(client, version.clone(), purpose).await?)
             }
         };
-        Ok(Self { client: client.clone(), connection, tap })
+        Ok(Self { client: client.clone(), connection, tap, synced: false })
     }
 
     /// Sync once. Returns how many rooms the response updated.
@@ -281,6 +331,14 @@ impl SyncSession {
         };
         self.tap.flush(app).await;
         stamp_synced(&self.client).await;
+        if !self.synced {
+            self.synced = true;
+            // The start-over, if this was one, is done; whoever syncs next
+            // resumes from this response.
+            if let Err(e) = self.client.state_store().remove_custom_value(RESTART_FLOOR_KEY).await {
+                warn!("Could not clear the restart floor: {e}");
+            }
+        }
         Ok(rooms)
     }
 }
@@ -330,6 +388,11 @@ pub fn configured_mode(app: Option<&tauri::AppHandle>) -> SyncMode {
         .unwrap_or_default()
 }
 
+/// Consecutive failures before the frontend hears the connection is lost. One
+/// is routine — the first poll after the machine wakes from sleep, a dropped
+/// long poll — and is retried within a couple of seconds.
+const FAILURES_BEFORE_DISCONNECTED: u32 = 2;
+
 /// Tell the frontend the connection came up or went down, on a change only.
 fn set_connected(app: Option<&tauri::AppHandle>, connected: &mut bool, now: bool) {
     if *connected == now {
@@ -338,14 +401,6 @@ fn set_connected(app: Option<&tauri::AppHandle>, connected: &mut bool, now: bool
     *connected = now;
     if let Some(handle) = app {
         let _ = handle.emit(crate::events::EVENT_CONNECTED, now);
-    }
-}
-
-/// The session starts over: what it re-sends from before the last successful
-/// sync is catch-up, not news.
-async fn starting_over(client: &Client) {
-    if let Some(at) = last_synced_ms(client).await {
-        crate::events::raise_catch_up_floor(at);
     }
 }
 
@@ -366,6 +421,7 @@ pub async fn run_warm(client: &Client, app: Option<&tauri::AppHandle>, mode: Syn
     let mut worked = false;
     let mut resets = 0u32;
     let mut refusals = 0u32;
+    let mut failures = 0u32;
 
     loop {
         if !protocol.same_as(&recorded_protocol(client).await) {
@@ -397,6 +453,7 @@ pub async fn run_warm(client: &Client, app: Option<&tauri::AppHandle>, mode: Syn
                     backoff.reset();
                     resets = 0;
                     refusals = 0;
+                    failures = 0;
                     set_connected(app, &mut connected, true);
                     tracing::debug!("Sync response: {rooms} room(s)");
                 }
@@ -414,7 +471,10 @@ pub async fn run_warm(client: &Client, app: Option<&tauri::AppHandle>, mode: Syn
                 }
                 Err(failure) => {
                     error!("Sync error ({} sync): {failure}", protocol.name());
-                    set_connected(app, &mut connected, false);
+                    failures += 1;
+                    if failures >= FAILURES_BEFORE_DISCONNECTED {
+                        set_connected(app, &mut connected, false);
+                    }
                     if let SyncFailure::Refused(_) = failure {
                         refusals += 1;
                     }
@@ -512,6 +572,9 @@ mod warm_loop_tests {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
+        // The loop reports each response to the push path's completion count,
+        // which push_wake's tests wait on.
+        let _serial = crate::push_wake::COMPLETION_TESTS.lock().await;
         let client = hs.client.clone();
         let task = tokio::spawn(async move { run_warm(&client, None, mode).await });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -542,11 +605,46 @@ mod warm_loop_tests {
             .mount_as_scoped(&hs.server)
             .await;
         let _sync = hs.mount_sync(joined_rooms(&[("!fallback:example.org", vec![own_join()])])).await;
+        // As if Sliding Sync had worked on an earlier run.
+        record_protocol(&hs.client, &Protocol::Sliding(Version::Unstable)).await;
 
-        run_until(&hs, SyncMode::Sliding, || async { hs.requests_to("/v3/sync").await > 0 }).await;
+        // Recorded once classic sync has synced.
+        run_until(&hs, SyncMode::Sliding, || async {
+            matches!(recorded_protocol(&hs.client).await, Protocol::Classic)
+        })
+        .await;
 
         assert_eq!(hs.sliding_sync_requests().await.len(), 1, "one try, then classic");
-        assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Classic));
+    }
+
+    /// A server restarting answers with gateway errors for a while. That is no
+    /// reason to give up on Sliding Sync for the run — the fallback would be a
+    /// classic sync from no position at all.
+    #[test]
+    fn only_the_server_itself_refusing_counts_against_sliding_sync() {
+        use matrix_sdk::ruma::api::error::{ErrorBody, FromHttpResponseError, StandardErrorBody};
+        use matrix_sdk::ruma::api::client::uiaa::UiaaResponse;
+        use matrix_sdk::HttpError;
+
+        let answered = |status: u16, body: ErrorBody| -> matrix_sdk::Error {
+            let error = body.into_error(matrix_sdk::ruma::exports::http::StatusCode::from_u16(status).unwrap());
+            let api = UiaaResponse::MatrixError(error);
+            HttpError::Api(Box::new(FromHttpResponseError::Server(api))).into()
+        };
+        let matrix = || {
+            ErrorBody::Standard(
+                serde_json::from_value::<StandardErrorBody>(json!({ "errcode": "M_FORBIDDEN", "error": "no" })).unwrap(),
+            )
+        };
+        let html = || ErrorBody::NotJson {
+            bytes: Default::default(),
+            deserialization_error: std::sync::Arc::new(serde_json::from_str::<serde_json::Value>("<html>").unwrap_err()),
+        };
+
+        assert!(matches!(SyncFailure::from_error(answered(400, matrix())), SyncFailure::Refused(_)));
+        assert!(matches!(SyncFailure::from_error(answered(502, matrix())), SyncFailure::Failed(_)));
+        assert!(matches!(SyncFailure::from_error(answered(429, matrix())), SyncFailure::Failed(_)));
+        assert!(matches!(SyncFailure::from_error(answered(403, html())), SyncFailure::Failed(_)));
     }
 
     /// After `M_UNKNOWN_POS` the next connection starts from the first batch of
@@ -558,11 +656,17 @@ mod warm_loop_tests {
         let room = "!reset:example.org";
         let ok = |pos: &str| ResponseTemplate::new(200).set_body_json(sliding_rooms(pos, &[(room, vec![own_join()])], vec![]));
         let forgot = json!({ "errcode": "M_UNKNOWN_POS", "error": "Unknown position" });
+        let started = now_ms();
         mount_sliding_once(&hs, 1, ok("reset-1")).await;
         mount_sliding_once(&hs, 2, ResponseTemplate::new(400).set_body_json(forgot)).await;
         let _rest = hs.mount_sliding_sync(sliding_rooms("reset-2", &[(room, vec![own_join()])], vec![])).await;
 
-        run_until(&hs, SyncMode::Sliding, || async { hs.sliding_sync_requests().await.len() >= 3 }).await;
+        // The reset is remembered from the second request until the new
+        // connection's first response.
+        run_until(&hs, SyncMode::Sliding, || async {
+            hs.sliding_sync_requests().await.len() >= 3 && unfinished_restart(&hs.client).await.is_none()
+        })
+        .await;
 
         let requests = hs.sliding_sync_requests().await;
         let pos = |i: usize| {
@@ -575,6 +679,9 @@ mod warm_loop_tests {
         assert_eq!(pos(2), None, "the new connection has no position");
         assert_eq!(requests[2].1["lists"][sliding::LIST_NAME]["ranges"], json!([[0, 49]]));
         assert!(matches!(recorded_protocol(&hs.client).await, Protocol::Sliding(_)));
-        assert!(last_synced_ms(&hs.client).await.is_some());
+        assert!(
+            crate::events::is_catch_up(started),
+            "what the new connection re-sends from before the reset is catch-up"
+        );
     }
 }

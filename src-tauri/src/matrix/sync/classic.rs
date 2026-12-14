@@ -61,7 +61,15 @@ pub struct ClassicSession {
     base: SyncSettings,
     cursor: SyncCursor,
     purpose: Purpose,
+    /// When the last request went out, for [`MIN_WARM_INTERVAL`].
+    last_request: Option<tokio::time::Instant>,
 }
+
+/// The least time between two of the warm loop's requests. A long poll that
+/// returns early — typing, receipts, a busy account — would otherwise be
+/// followed at once by the next, as fast as the server answers. The SDK's own
+/// sync loop, which the warm loop used before, throttles to the same second.
+const MIN_WARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl ClassicSession {
     pub async fn open(client: &Client, purpose: Purpose) -> Self {
@@ -81,11 +89,17 @@ impl ClassicSession {
         if purpose == Purpose::Wake {
             info!("Push wake starting from sync token: {}", describe_token(cursor.token()));
         }
-        Self { base, cursor, purpose }
+        Self { base, cursor, purpose, last_request: None }
     }
 
     /// One `/sync`, folded into the store. Returns how many rooms it updated.
     pub async fn next(&mut self, client: &Client) -> Result<usize, matrix_sdk::Error> {
+        if self.purpose == Purpose::Warm {
+            if let Some(last) = self.last_request {
+                tokio::time::sleep_until(last + MIN_WARM_INTERVAL).await;
+            }
+            self.last_request = Some(tokio::time::Instant::now());
+        }
         let before = self.cursor.token().map(str::to_owned);
         match client.sync_once(self.cursor.settings(&self.base)).await {
             Ok(response) => {

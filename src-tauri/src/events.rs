@@ -69,7 +69,7 @@ pub fn raise_catch_up_floor(at_ms: u64) {
 
 /// Whether an event sent at `timestamp` predates what this session treats as
 /// new: app startup, or the floor a sync that started over set.
-fn is_catch_up(timestamp: u64) -> bool {
+pub(crate) fn is_catch_up(timestamp: u64) -> bool {
     catch_up_given(
         timestamp,
         STARTUP_TIME_MS.get().copied().unwrap_or(0),
