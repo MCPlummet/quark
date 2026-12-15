@@ -1695,7 +1695,7 @@ Right-click (desktop) or long-press (touch) opens Quark's own menu in place of t
 
 Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within the chip row, `Enter`/`Space` activates, `Esc` dismisses and returns the caret to wherever it was. Dismissing never runs anything.
 
-**The hint column is the live keymap, and it is live in the menu too.** A row's hint is the action's current binding, so a quarkrc remap shows up in the menu. An open menu holds focus and the app's global keys are suspended while it does, so the menu honours its own hints: right-click a message and press `E` and you get the editor, the same as with the menu closed. Hints are read in keymap syntax — a single character (`E`, `@`, case-sensitive), a chord (`Ctrl-x`, `Ctrl-Shift-v`, folded the way the keymap folds them, Cmd included), or a run of letters (`dd`, which waits for the whole sequence and is abandoned if you navigate instead). Actions the keymap doesn't own — the text field's clipboard keys — carry a fixed `hint` in the registry instead. A hint that names no keystroke (`↗`, the system browser) is documentation. A greyed row still claims its key, so `E` on someone else's message does nothing rather than leaking through.
+**The hint column is the live keymap, and it is live in the menu too.** A row's hint is the action's current binding, so a quarkrc remap shows up in the menu. An open menu holds focus and the app's global keys are suspended while it does, so the menu honours its own hints: right-click a message and press `E` and you get the editor, the same as with the menu closed. Hints are read in keymap syntax — a single character (`E`, `@`, case-sensitive), a chord (`Ctrl-x`, `Ctrl-Shift-v`, folded the way the keymap folds them, Cmd included), or a run of letters (`dd`, which waits for the whole sequence and is abandoned if you navigate instead). Actions the keymap doesn't own — the text field's clipboard keys — carry a fixed `hint` in the registry instead. A hint that names no keystroke (`↗`, the browser) is documentation. A greyed row still claims its key, so `E` on someone else's message does nothing rather than leaking through.
 
 **Compose menu** — right-click inside the compose box. The only place formatting appears: you are editing text you own.
 
@@ -1798,7 +1798,7 @@ Opened via `:settings` or the settings UI affordance. The dialog has eight tabs,
 
 | Tab | Contents |
 |-----|----------|
-| **General** | Theme selector, notification toggles, send-key behaviour, read-receipt toggles, typing-notice toggle, confirm-redact toggle |
+| **General** | Theme selector, notification toggles, send-key behaviour, read-receipt toggles, typing-notice toggle, confirm-redact toggle, the browser links open in (desktop) |
 | **Account** | Devices & Verification — see below |
 | **Media** | Image auto-load, max dimensions, cache-size limit |
 | **GIF** | Provider (Klipy / Giphy), API key, content rating |
@@ -1822,7 +1822,7 @@ The tab strip never scrolls horizontally; long option text is constrained within
 
 #### About tab
 
-Shows the running app version, a "Quark on GitHub" link (opens in the system browser), and the **Updates** section. The Updates section (release channel dropdown + auto-check toggle) is shown on **desktop only**; it is hidden on mobile, where in-app updates are not supported.
+Shows the running app version, a "Quark on GitHub" link (opens like any other link, see `[links]`), and the **Updates** section. The Updates section (release channel dropdown + auto-check toggle) is shown on **desktop only**; it is hidden on mobile, where in-app updates are not supported.
 
 ---
 
@@ -2242,7 +2242,8 @@ a quote; no `<br>` touches the block. Whenever a message has a
 newline would collapse to a space.
 
 Activation is a **single capture-phase guard on the document**, not a listener
-per anchor. Left click and middle click both open the URL in the system browser
+per anchor. Left click and middle click both open the URL in the browser (the
+system default, or the one set in `[links] browser`)
 and cancel the in-window navigation; middle-click `mousedown` is cancelled too,
 since the engine starts navigating (and autoscroll) before `auxclick` fires.
 Modifiers are ignored on purpose: "open in a new tab" means nothing in a
@@ -2933,15 +2934,20 @@ auto_check = true             # check for an update shortly after sync starts
 
 [links]
 browser = ""                  # command that opens links; "" = the system default.
-                              # The URL is appended, or replaces %u:
+                              # The URL is appended, or replaces %u (or %U):
                               #   browser = "firefox"
-                              #   browser = "open -a \"Google Chrome\""
+                              #   browser = "open -a 'Google Chrome'"
                               #   browser = "flatpak run org.mozilla.firefox %u"
                               # Run directly, never through a shell; quotes group
-                              # words. Applies to http(s) links only — mailto: and
+                              # words. Never put %u inside an `sh -c` string: the
+                              # URL comes from a message, and that shell would run
+                              # it. Applies to http(s) links only — mailto: and
                               # magnet: go to the OS handler. Ignored on iOS/Android.
-                              # Also: `:set browser=…` and Settings → General → Link,
-                              # which lists the browsers it finds installed.
+                              # Also: `set browser=…` in quarkrc (single quotes
+                              # there: a double one after a space starts a comment),
+                              # and Settings → General → Link, which offers only the
+                              # browsers it finds. Quark runs this command, so the
+                              # webview can't set any other (`set_link_browser`).
 
 [user_colors]                 # see User colors
 name = true                   # color the sender's name
