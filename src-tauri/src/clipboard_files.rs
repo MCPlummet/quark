@@ -11,12 +11,12 @@
 //! here — the command takes no arguments, and the only paths it opens are the
 //! ones the OS clipboard lists — so it cannot be steered at an arbitrary file
 //! by anything the webview sends. The one way a page could influence it is by
-//! writing a URI list to the clipboard itself (a `copy` event's `setData`), and
-//! that is refused twice over: a list Quark's own process is serving is ignored
-//! (`commands::read_clipboard_files` asks GDK who owns the selection), and so is
-//! any selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to
-//! everything a page writes — which also covers a clipboard manager re-serving
-//! a page's list after Quark lets go of it.
+//! writing a URI list to the clipboard itself (a `copy` event's `setData`).
+//! Any selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to
+//! everything a page writes, is refused on either clipboard. That also covers a
+//! clipboard manager re-serving a page's list after Quark lets go of it. A read
+//! is refused as well while Quark owns the selection it would read, as far as
+//! GDK's answer can be trusted for that clipboard (see [`QuarkOwns`]).
 //!
 //! The list is parsed here rather than through a clipboard crate's file-list
 //! getter: entries are `\r\n`-terminated (RFC 2483, and what Qt and GTK both
@@ -174,10 +174,43 @@ pub fn read_listed_files(entries: Vec<Result<PathBuf, String>>, max_total: u64) 
     out
 }
 
+/// The clipboard selection GDK says Quark owns: X `CLIPBOARD` on GDK's X11
+/// backend, the Wayland selection on its Wayland one.
+///
+/// The two can disagree. Under Xwayland the compositor takes X `CLIPBOARD` back
+/// from an X11 client only when an X11 window gains focus, so a copy another app
+/// makes while Quark keeps focus (a KDE Connect share, a clipboard manager)
+/// leaves Quark named as the X owner of a selection it no longer holds. That
+/// answer can't refuse the Wayland read, which sees the other app's copy: it is
+/// guarded by [`WEBKIT_PAGE_DATA`] alone, which every page write carries there
+/// too. The X11 read is refused either way, since Xwayland mirrors a selection
+/// Quark owns on Wayland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum QuarkOwns {
+    Nothing,
+    X11Selection,
+    WaylandSelection,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl QuarkOwns {
+    /// Whether the Wayland selection may be read.
+    fn allows_wayland_read(self) -> bool {
+        self != Self::WaylandSelection
+    }
+
+    /// Whether X `CLIPBOARD` may be read.
+    fn allows_x11_read(self) -> bool {
+        self == Self::Nothing
+    }
+}
+
 /// Read the files a file manager put on the OS clipboard. Empty when the
-/// clipboard holds no file list — which is every ordinary text paste.
-pub fn read_clipboard_files() -> Result<ClipboardFiles, String> {
-    match read_os_clipboard()? {
+/// clipboard holds no file list (every ordinary text paste), or when the list
+/// is one Quark wrote itself.
+pub fn read_clipboard_files(owns: QuarkOwns) -> Result<ClipboardFiles, String> {
+    match read_os_clipboard(owns)? {
         Some(list) => Ok(read_listed_files(parse_copied_list(&list), MAX_TOTAL_BYTES)),
         None => Ok(ClipboardFiles::default()),
     }
@@ -186,17 +219,21 @@ pub fn read_clipboard_files() -> Result<ClipboardFiles, String> {
 /// Only Linux is handled: that is where WebKitGTK shows a copied file to the
 /// page as text alone. Elsewhere, and on mobile, a paste gets no file list.
 #[cfg(not(target_os = "linux"))]
-fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
+fn read_os_clipboard(_owns: QuarkOwns) -> Result<Option<CopiedList>, String> {
     Ok(None)
 }
 
 #[cfg(target_os = "linux")]
-fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
+fn read_os_clipboard(owns: QuarkOwns) -> Result<Option<CopiedList>, String> {
     // A Wayland session is read over the data-control protocol, which lets a
     // client read the selection without holding keyboard focus the way the
     // core protocol demands. Compositors without it (Mutter, for one) fall back
     // to X11, where XWayland mirrors the Wayland clipboard.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty()) {
+        if !owns.allows_wayland_read() {
+            tracing::debug!("Quark owns the Wayland clipboard; not reading it as copied files");
+            return Ok(None);
+        }
         match linux::read_wayland() {
             Ok(list) => return Ok(list),
             Err(linux::WaylandError::Unavailable(why)) => {
@@ -206,6 +243,10 @@ fn read_os_clipboard() -> Result<Option<CopiedList>, String> {
         }
     }
     if std::env::var_os("DISPLAY").is_some() {
+        if !owns.allows_x11_read() {
+            tracing::debug!("Quark owns the X11 clipboard; not reading it as copied files");
+            return Ok(None);
+        }
         return linux::read_x11();
     }
     Ok(None)
@@ -319,6 +360,25 @@ mod tests {
                 Err(e) => format!("ERR {e}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stale_x11_owner_blocks_only_the_x11_read() {
+        assert!(QuarkOwns::X11Selection.allows_wayland_read());
+        assert!(!QuarkOwns::X11Selection.allows_x11_read());
+    }
+
+    #[test]
+    fn owning_the_wayland_selection_blocks_both_reads() {
+        // Xwayland mirrors it, so the X11 fallback would read Quark's own list.
+        assert!(!QuarkOwns::WaylandSelection.allows_wayland_read());
+        assert!(!QuarkOwns::WaylandSelection.allows_x11_read());
+    }
+
+    #[test]
+    fn another_apps_copy_may_be_read_either_way() {
+        assert!(QuarkOwns::Nothing.allows_wayland_read());
+        assert!(QuarkOwns::Nothing.allows_x11_read());
     }
 
     #[test]
