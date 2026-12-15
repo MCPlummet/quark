@@ -24,6 +24,8 @@ const BLOCK_TAGS = new Set([
 interface FlatText {
   text: string;
   at: Array<Spot | null>;
+  /** The markdown the HTML's formatting stands for, by the index it goes in before (see sourceOf). */
+  marks: Map<number, string>;
 }
 
 /** A character of a FlatText: one in a text node, or a <br> or <img>. */
@@ -37,10 +39,31 @@ type Spot = { node: Text; offset: number } | Element;
  */
 const MAX_REPAIR_DEPTH = 32;
 
+/** The marker Quark's formatter turns into each inline element, at both its ends. */
+const MARKERS: Record<string, string> = {
+  B: "**", STRONG: "**", I: "*", EM: "*", U: "__", S: "~~", DEL: "~~", CODE: "`",
+};
+
+/** The markdown `el` stands for, before and after its content; none for an element that has none. */
+function markersOf(el: Element): [string, string] {
+  if (el.tagName === "A") {
+    const href = el.getAttribute("href") ?? "";
+    // A bare URL some client linkified was typed as it reads.
+    const bare = (url: string): string => url.replace(/^(?:https?:\/\/|mailto:)/, "").replace(/\/$/, "");
+    return bare(href) === bare(el.textContent ?? "") ? ["", ""] : ["[", `](${href})`];
+  }
+  const marker = el.hasAttribute("data-mx-spoiler") ? "||" : (MARKERS[el.tagName] ?? "");
+  return [marker, marker];
+}
+
 /** `root`'s FlatText, or null when it nests deeper than MAX_REPAIR_DEPTH. */
 function flatten(root: Element): FlatText | null {
   const chars: string[] = [];
   const at: FlatText["at"] = [];
+  const marks: FlatText["marks"] = new Map();
+  const mark = (markdown: string): void => {
+    if (markdown) marks.set(chars.length, (marks.get(chars.length) ?? "") + markdown);
+  };
   let quotes = 0;
   const push = (ch: string, spot: Spot | null): void => {
     if (quotes > 0 && ch !== "\n" && (chars.length === 0 || chars[chars.length - 1] === "\n")) {
@@ -57,21 +80,57 @@ function flatten(root: Element): FlatText | null {
         for (let i = 0; i < child.data.length; i++) push(child.data[i], { node: child, offset: i });
       } else if (child instanceof Element) {
         if (child.tagName === "BR" || child.tagName === "IMG") {
+          // Only a shortcode: any other alt is text the sender's HTML hides.
+          if (child.tagName === "IMG") mark(/^:[^:\s]+:$/.exec(child.getAttribute("alt") ?? "")?.[0] ?? "\uFFFC");
           push(child.tagName === "BR" ? "\n" : "\uFFFC", child);
           continue;
         }
         const block = BLOCK_TAGS.has(child.tagName);
         const quote = child.tagName === "BLOCKQUOTE";
+        const [opening, closing] = markersOf(child);
         if (block) push("\n", null);
         if (quote) quotes++;
+        mark(opening);
         if (!walk(child, depth + 1)) return false;
+        mark(closing);
         if (quote) quotes--;
         if (block) push("\n", null);
       }
     }
     return true;
   };
-  return walk(root, 0) ? { text: chars.join(""), at } : null;
+  return walk(root, 0) ? { text: chars.join(""), at, marks } : null;
+}
+
+/**
+ * The text from `from` to `to` with its formatting written back as the markdown
+ * it came from: `<u>init</u>` as `__init__`, a custom emoji as its
+ * `:shortcode:`. For code a formatter mangled, that is the code as typed.
+ */
+function sourceOf(flat: FlatText, from: number, to: number): string {
+  let source = "";
+  for (let i = from; i <= to; i++) {
+    source += flat.marks.get(i) ?? "";
+    const spot = flat.at[i];
+    if (i < to && !(spot instanceof Element && spot.tagName === "IMG")) source += flat.text[i];
+  }
+  return source;
+}
+
+/** Whether two pieces of code differ in nothing but whitespace, which HTML doesn't keep reliably. */
+function sameCode(a: string, b: string): boolean {
+  const bare = (s: string): string => s.replace(/[\s\0]+/g, "");
+  return bare(a) === bare(b);
+}
+
+/** The outermost spoiler within `root` that `spot` sits in, if any. */
+function spoilerAround(spot: Spot | null, root: Element): Element | null {
+  let found: Element | null = null;
+  const start = spot && (spot instanceof Element ? spot : spot.node.parentElement);
+  for (let el = start; el && el !== root; el = el.parentElement) {
+    if (el.hasAttribute("data-mx-spoiler")) found = el;
+  }
+  return found;
 }
 
 /**
@@ -93,8 +152,12 @@ function flatten(root: Element): FlatText | null {
  * the sender's HTML says stays as sent: mentions, quotes, formatting from
  * whatever client sent it. Nothing is parsed as markdown, and the work is one
  * walk over the body. If the two don't find the same fences, in order, with
- * the same languages, or the HTML shows one across a block's edge, nothing
- * changes.
+ * the same languages and the same code, or the HTML shows one across a block's
+ * edge, nothing changes.
+ *
+ * The code has to match because other clients show the HTML: a sender could
+ * otherwise have them show one command and Quark another. A block inside a
+ * spoiler stays as sent too, since lifting it out would show what was hidden.
  *
  * No Range is used: WebKit keeps each one until it is collected and updates
  * every one on every later removal, anywhere in the document, so a Range per
@@ -118,6 +181,10 @@ export function repairTextFences(el: HTMLElement, html: string, body: string): v
   let limit = flat.text.length;
   for (let k = found.length - 1; k >= 0; k--) {
     const { open, close } = found[k];
+    const code = sourceOf(flat, lineStarts[open + 1], lineStarts[close] - 1);
+    if (!sameCode(code, wanted[k].code)) return;
+    const spoiler = spoilerAround(flat.at[lineStarts[open]], el);
+    if (spoiler && spoiler === spoilerAround(flat.at[lineStarts[close]], el)) return;
     // [from, to): the fence lines and what's between them, plus the line break
     // each side and one blank line beside it — the block's own edges break the
     // line, as when the composer sends a block.
