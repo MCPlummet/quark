@@ -94,10 +94,14 @@ mod imp {
         conn: Mutex<Connection>,
         path: PathBuf,
         /// Rooms whose stored event cache has been copied into this index by
-        /// tier-2 search (#189). From then on sync and back-pagination keep the
-        /// index a superset of the cache, so a zero-hit index search is the
-        /// answer and the cache need not be walked again. In memory only: after
-        /// a restart, the first zero-hit search walks the cache once more.
+        /// tier-2 search (#189), with every message in it decrypted. From then
+        /// on sync and back-pagination keep the index a superset of the cache,
+        /// so a zero-hit index search is the answer and the cache need not be
+        /// walked again. An event that is still encrypted breaks that: the SDK
+        /// can decrypt it in the store later without anything feeding the
+        /// index, so a room holding one is never marked, and one arriving over
+        /// sync unmarks it (`forget_seeded_from_cache`). In memory only: after a
+        /// restart, the first zero-hit search walks the cache once more.
         seeded_from_cache: Mutex<std::collections::HashSet<String>>,
     }
 
@@ -318,6 +322,15 @@ mod imp {
             self.seeded_from_cache.lock().is_ok_and(|seeded| seeded.contains(room_id))
         }
 
+        /// Forget that `room_id` was seeded, so its next zero-hit tier-2
+        /// search walks the stored cache again. Called when an event that
+        /// can't be decrypted yet arrives for the room.
+        pub fn forget_seeded_from_cache(&self, room_id: &str) {
+            if let Ok(mut seeded) = self.seeded_from_cache.lock() {
+                seeded.remove(room_id);
+            }
+        }
+
         /// Wipe the entire index (all rooms). Used by "clear search cache".
         pub fn clear(&self) -> Result<(), String> {
             let conn = self.conn.lock().map_err(|_| "index lock poisoned")?;
@@ -381,6 +394,7 @@ mod imp {
         pub fn is_seeded_from_cache(&self, room_id: &str) -> bool {
             false
         }
+        pub fn forget_seeded_from_cache(&self, room_id: &str) {}
         pub fn room_total(&self, room_id: &str) -> Result<Option<u64>, String> {
             Ok(None)
         }
@@ -493,5 +507,15 @@ mod tests {
         idx.clear().unwrap();
         assert_eq!(idx.count("!r:x", "hi", None).unwrap(), 0);
         assert!(!idx.is_indexed_to_start("!r:x").unwrap());
+    }
+
+    #[test]
+    fn forgetting_a_seeded_room_leaves_the_others() {
+        let (_d, idx) = open_tmp();
+        idx.mark_seeded_from_cache("!a:x");
+        idx.mark_seeded_from_cache("!b:x");
+        idx.forget_seeded_from_cache("!a:x");
+        assert!(!idx.is_seeded_from_cache("!a:x"));
+        assert!(idx.is_seeded_from_cache("!b:x"));
     }
 }
