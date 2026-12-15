@@ -5,7 +5,7 @@
 // SettingsDialog._buildGeneralTab; behaviour is unchanged — the host now drives
 // it through SettingsTabContext (controls/close/dispatch) instead of `this`.
 
-import { getAppConfig, getDevtoolsSupport, listBrowsers, setAppConfig } from "../../../ipc/app_config.js";
+import { getAppConfig, getDevtoolsSupport, listBrowsers, setAppConfig, setLinkBrowser } from "../../../ipc/app_config.js";
 import type { AppConfig, BrowserChoice, DevtoolsSupport } from "../../../ipc/app_config.js";
 import { applyReadReceiptVisibility } from "../../../app/actions.js";
 import { AppState } from "../../../app/state.js";
@@ -20,14 +20,14 @@ export const generalTab: SettingsTab = {
     const { content, controls } = ctx;
     const { section, loading } = controls.loadingSection(content);
 
-    // Mobile has no browser choice: the OS owns link handling there.
-    const browsers: Promise<BrowserChoice[]> = ctx.isMobile
-      ? Promise.resolve([])
-      : listBrowsers().catch(() => []);
-
     let cfg: AppConfig;
+    let browsers: BrowserChoice[];
     try {
-      cfg = await getAppConfig();
+      [cfg, browsers] = await Promise.all([
+        getAppConfig(),
+        // Mobile has no browser choice: the OS owns link handling there.
+        ctx.isMobile ? [] : listBrowsers().catch(() => []),
+      ]);
     } catch {
       loading.textContent = "Failed to load config.";
       return;
@@ -37,6 +37,8 @@ export const generalTab: SettingsTab = {
     section.appendChild(controls.sectionTitle("General"));
 
     let draft = structuredClone(cfg);
+    // Saved by a command of its own: setAppConfig leaves `links` as stored.
+    let linkBrowser = cfg.links.browser;
 
     section.appendChild(controls.checkbox(
       "Confirm before redacting messages",
@@ -148,8 +150,8 @@ export const generalTab: SettingsTab = {
       (v) => { draft = { ...draft, general: { ...draft.general, send_typing_notifications: v } }; },
     ));
 
-    if (!ctx.isMobile) section.appendChild(linkSection(controls, await browsers, draft.links.browser, (browser) => {
-      draft = { ...draft, links: { ...draft.links, browser } };
+    if (!ctx.isMobile) section.appendChild(linkSection(controls, browsers, linkBrowser, (browser) => {
+      linkBrowser = browser;
     }));
 
     // (Session verification / cross-signing and the prompt-to-verify toggle now
@@ -205,6 +207,10 @@ export const generalTab: SettingsTab = {
     actions.className = "settings-dialog__actions";
     actions.appendChild(controls.saveButton(async () => {
       await setAppConfig(draft);
+      if (linkBrowser !== cfg.links.browser) {
+        await setLinkBrowser(linkBrowser);
+        cfg.links.browser = linkBrowser;
+      }
       // Apply runtime-visible changes immediately (the vim-mode state listener
       // drives editor behaviour; read-receipt visibility re-seeds/clears here).
       AppState.set("vimMode", draft.general.vim_mode);
@@ -220,15 +226,12 @@ export const generalTab: SettingsTab = {
   },
 };
 
-/** Value of the browser select's "Custom command…" option. Can't collide with
- *  a real command: no browser command starts with a NUL. */
-const CUSTOM_BROWSER = "\u0000custom";
-
 /**
  * Settings → General → Link: which browser opens links. The select offers the
- * system default, every browser `list_browsers` found, and a custom command,
- * which reveals a text field. A stored command that matches no preset (typed
- * by hand, or a browser since uninstalled) opens as custom so it isn't lost.
+ * system default and every browser `list_browsers` found. Any other command
+ * comes only from config.toml or quarkrc, because Quark runs it and the webview
+ * must not choose what runs. One stored there is listed as it is, so opening
+ * Settings doesn't lose it.
  */
 export function linkSection(
   controls: SettingsControls,
@@ -239,39 +242,16 @@ export function linkSection(
   const wrap = document.createElement("div");
   wrap.appendChild(controls.sectionTitle("Link"));
 
-  const value = current.trim();
-  const isPreset = value === "" || browsers.some((b) => b.command === value);
-  let custom = isPreset ? "" : current;
+  const options: [string, string][] = [
+    ["", "System default browser"],
+    ...browsers.map((b): [string, string] => [b.command, b.name]),
+  ];
+  if (!options.some(([command]) => command === current)) options.push([current, `Custom: ${current}`]);
+  wrap.appendChild(controls.selectRow("Open links in", current, options, onChange));
 
-  const customRow = controls.textRow("Browser command", custom, "firefox --new-window", (v) => {
-    custom = v;
-    onChange(v);
-  });
   const hint = document.createElement("div");
   hint.className = "settings-dialog__hint";
-  hint.textContent = "The link is added to the end, or replaces %u wherever it appears.";
-  const showCustom = (on: boolean) => {
-    customRow.style.display = on ? "" : "none";
-    hint.style.display = on ? "" : "none";
-  };
-
-  wrap.appendChild(controls.selectRow(
-    "Open links in",
-    isPreset ? value : CUSTOM_BROWSER,
-    [
-      ["", "System default browser"],
-      ...browsers.map((b): [string, string] => [b.command, b.name]),
-      [CUSTOM_BROWSER, "Custom command…"],
-    ],
-    (v) => {
-      const isCustom = v === CUSTOM_BROWSER;
-      showCustom(isCustom);
-      onChange(isCustom ? custom : v);
-      if (isCustom) customRow.querySelector("input")?.focus();
-    },
-  ));
-  wrap.appendChild(customRow);
+  hint.textContent = "For any other command, set browser under [links] in config.toml.";
   wrap.appendChild(hint);
-  showCustom(!isPreset);
   return wrap;
 }

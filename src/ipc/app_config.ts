@@ -160,6 +160,15 @@ export async function openDevtools(): Promise<void> {
   return invoke<void>("open_devtools");
 }
 
+/**
+ * Choose the browser links open in: "" for the system default, or the command
+ * of one {@link listBrowsers} found. The backend refuses anything else, and
+ * {@link setAppConfig} leaves `links` as stored.
+ */
+export async function setLinkBrowser(command: string): Promise<void> {
+  return invoke<void>("set_link_browser", { command });
+}
+
 /** Browsers installed on this machine (none on mobile). */
 export async function listBrowsers(): Promise<BrowserChoice[]> {
   return invoke<BrowserChoice[]>("list_browsers");

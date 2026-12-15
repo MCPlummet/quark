@@ -3154,7 +3154,8 @@ pub async fn get_app_config(
 
 /// Persist updated application configuration to disk and update in-memory state.
 /// Also syncs the media cache size limit when `media.cache_size_mb` changes.
-/// `[user_colors.overrides]` is kept as stored: `set_user_color_override` owns it.
+/// `[user_colors.overrides]` and `[links]` are kept as stored:
+/// `set_user_color_override` and `set_link_browser` own them.
 #[tauri::command]
 pub async fn set_app_config(
     app: tauri::AppHandle,
@@ -4053,6 +4054,27 @@ pub async fn open_external_url(
         #[allow(deprecated)]
         app_handle.shell().open(url, None).map_err(|e| e.to_string())
     }
+}
+
+/// Choose the browser links open in: the system default (empty), or the command
+/// of one `list_browsers` found. Nothing else is accepted from the webview,
+/// because Quark runs what is stored here (see `apply_whole_config`).
+#[tauri::command]
+pub async fn set_link_browser(
+    config_state: State<'_, Mutex<AppConfig>>,
+    paths: State<'_, crate::Paths>,
+    command: String,
+) -> Result<(), String> {
+    if !crate::browsers::is_choice(&command, &list_browsers().await) {
+        return Err("Not a browser found on this machine".into());
+    }
+    let path = crate::config::app_config::config_path_in(&paths.config_dir);
+    let mut guard = config_state.lock().map_err(|_| "App config lock poisoned")?;
+    let mut next = guard.clone();
+    next.links.browser = command;
+    crate::config::app_config::save_app_config_to(&path, &next)?;
+    *guard = next;
+    Ok(())
 }
 
 /// Browsers found on this machine, offered as presets for `[links] browser`.

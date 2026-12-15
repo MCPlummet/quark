@@ -141,9 +141,13 @@ describe("applySetOptions — updater", () => {
 });
 
 describe("applySetOptions — links", () => {
-  it("sets the browser command", () => {
-    const out = applySetOptions(DEFAULT_APP_CONFIG, [{ name: "browser", value: "open -a \"Google Chrome\"" }]);
-    expect(out.links.browser).toBe("open -a \"Google Chrome\"");
+  // The backend reads it from quarkrc itself and ignores one from the webview.
+  it("leaves the browser command to the backend, without calling it unknown", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const out = applySetOptions(DEFAULT_APP_CONFIG, [{ name: "browser", value: "firefox" }]);
+    expect(out.links.browser).toBe("");
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it("keeps the browser through an unrelated set", () => {

@@ -97,6 +97,12 @@ pub fn open_with(command: &str, url: &str) -> Result<(), String> {
     crate::child_env::spawn_detached(cmd).map_err(|e| format!("couldn't start `{}`: {e}", argv[0]))
 }
 
+/// Whether `command` is one Settings may store: the system default, or one of
+/// the `found` browsers' own commands.
+pub fn is_choice(command: &str, found: &[Browser]) -> bool {
+    command.is_empty() || found.iter().any(|b| b.command == command)
+}
+
 /// Browsers installed on this machine, in a fixed order. Empty on mobile.
 pub fn detect() -> Vec<Browser> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -232,6 +238,15 @@ mod tests {
     #[test]
     fn the_desktop_files_capital_placeholder_works_too() {
         assert_eq!(argv_for("chromium %U", "https://a.example/%U").unwrap(), vec!["chromium", "https://a.example/%U"]);
+    }
+
+    #[test]
+    fn settings_may_store_only_the_default_or_a_found_browser() {
+        let found = [Browser { name: "Firefox".into(), command: "firefox".into() }];
+        assert!(is_choice("", &found));
+        assert!(is_choice("firefox", &found));
+        assert!(!is_choice("firefox --new-window", &found));
+        assert!(!is_choice("sh -c 'touch /tmp/x'", &found));
     }
 
     #[test]

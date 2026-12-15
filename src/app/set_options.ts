@@ -17,21 +17,9 @@ export interface SetOption {
  * leaves the field untouched); unknown option names warn and are skipped.
  */
 export function applySetOptions(cfg: AppConfig, sets: SetOption[]): AppConfig {
-  const updated: AppConfig = {
-    general: { ...cfg.general },
-    sync: { ...cfg.sync },
-    media: { ...cfg.media },
-    gif: { ...cfg.gif },
-    emoji: { ...cfg.emoji },
-    home: { ...cfg.home },
-    cache: { ...cfg.cache },
-    updater: { ...cfg.updater },
-    links: { ...cfg.links },
-    // No `set` option touches it, but dropping it here would wipe the local
-    // color overrides on the next config write.
-    user_colors: { ...cfg.user_colors, overrides: { ...cfg.user_colors.overrides } },
-    debug: { ...cfg.debug },
-  };
+  // The whole config, not a list of its sections: the result is written back
+  // whole, so a section missed here would be wiped by the next `set`.
+  const updated = structuredClone(cfg);
 
   for (const { name, value } of sets) {
     switch (name) {
@@ -68,7 +56,7 @@ export function applySetOptions(cfg: AppConfig, sets: SetOption[]): AppConfig {
       case "update_channel": if (value === "stable" || value === "beta") updated.updater.channel = value; break;
       case "auto_update":    if (typeof value === "boolean") updated.updater.auto_check = value; break;
       // links
-      case "browser":        if (typeof value === "string")  updated.links.browser = value; break;
+      case "browser":        break; // The backend's: it names a program to run (see lib.rs).
       // debug
       case "devtools":       if (typeof value === "boolean") updated.debug.devtools = value; break;
       default:

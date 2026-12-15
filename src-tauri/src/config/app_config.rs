@@ -212,8 +212,8 @@ pub struct DebugConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LinksConfig {
     /// Browser command for opening links; empty means the system default.
-    /// The URL is appended, or replaces `%u` (e.g. `"firefox"`,
-    /// `open -a "Google Chrome"`). Ignored on iOS and Android.
+    /// The URL is appended, or replaces `%u` (e.g. `firefox`,
+    /// `open -a 'Google Chrome'`). Ignored on iOS and Android.
     #[serde(default)]
     pub browser: String,
 }
@@ -375,12 +375,19 @@ pub fn load_app_config_from(path: &std::path::Path) -> AppConfig {
 }
 
 /// A whole-config write (`set_app_config`) applied over `current`: the
-/// incoming config, except `[user_colors.overrides]`, which only
-/// `set_user_color_override` writes. A copy the frontend read before an
-/// override changed (a settings draft, `quarkrc` `set` options) would
-/// otherwise undo it.
+/// incoming config, except two parts other commands own.
+///
+/// `[user_colors.overrides]`: only `set_user_color_override` writes it. A copy
+/// the frontend read before an override changed (a settings draft, `quarkrc`
+/// `set` options) would otherwise undo it.
+///
+/// `[links]`: `browser` is a command Quark runs, so a whole config from the
+/// webview must not set it, or any script that got into the page could run a
+/// program of its choosing. `set_link_browser` takes only browsers Quark found;
+/// any other command comes from `config.toml` or `quarkrc`.
 pub fn apply_whole_config(current: &AppConfig, mut incoming: AppConfig) -> AppConfig {
     incoming.user_colors.overrides = current.user_colors.overrides.clone();
+    incoming.links = current.links.clone();
     incoming
 }
 
@@ -555,6 +562,15 @@ mod sync_config_tests {
 #[cfg(test)]
 mod whole_config_write_tests {
     use super::*;
+
+    #[test]
+    fn a_whole_config_write_cannot_set_the_browser_command() {
+        let mut current = AppConfig::default();
+        current.links.browser = "firefox".into();
+        let mut draft = AppConfig::default();
+        draft.links.browser = "sh -c 'touch /tmp/x'".into();
+        assert_eq!(apply_whole_config(&current, draft).links.browser, "firefox");
+    }
 
     #[test]
     fn a_whole_config_write_keeps_the_stored_color_overrides() {
