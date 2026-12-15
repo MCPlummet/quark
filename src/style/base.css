@@ -1516,9 +1516,10 @@ body.quark-room-dragging * {
 
 /* ── Code: inline `code` and fenced blocks ───────────────────────────────── */
 
-/* `.message-html` is added by renderFormattedBody to every body it renders,
-   on every surface, so these rules don't need the list of body classes the
-   rules above repeat. Message text is set in the sans --font-family-messages;
+/* `.message-html` is added by renderFormattedBody to every body it renders, and
+   by renderPlainBody to a plain one with code blocks in it, on every surface,
+   so these rules don't need the list of body classes the rules above repeat.
+   Message text is set in the sans --font-family-messages;
    without this, <code> falls back to the browser's monospace rather than the
    theme's. Colours come from --code-* and --syntax-* (a theme's
    [colors.syntax] table, defaults in vars.css) and never from the white-alpha
