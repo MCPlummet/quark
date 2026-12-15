@@ -97,7 +97,7 @@ const escapeAttr = (s: string): string => escapeText(s).replace(/"/g, "&quot;");
  */
 export function markdownToHtml(text: string, opts: MarkdownOptions = {}): string | undefined {
   const st: RenderState = { resolveEmoji: opts.resolveEmoji, stash: [], markup: false };
-  const html = renderBlocks(parseBlocks(sourceLines(text)), st);
+  const html = renderBlocks(parseBlocks(sourceLines(text), MARKDOWN), st);
   if (!st.markup) return undefined;
 
   // Restore stashed fragments as raw HTML. Newlines were already turned into
@@ -168,9 +168,13 @@ export type FencedPiece =
 export function splitFencedCode(text: string): FencedPiece[] {
   if (!text.includes("```")) return [{ kind: "text", text }];
   return plainBlocks(text).flatMap((b): FencedPiece[] => {
-    if (b.kind === "code") return [{ kind: "code", lang: b.lang, text: plainCode(b) }];
-    if (b.kind === "text" && b.lines.length > 0) return [{ kind: "text", text: joinLines(b.lines) }];
-    return [];
+    switch (b.kind) {
+      case "code":
+        return [{ kind: "code", lang: b.lang, text: joinLines(b.lines) }];
+      case "text":
+        // Empty once the blank line it was is dropped.
+        return b.lines.length > 0 ? [{ kind: "text", text: joinLines(b.lines) }] : [];
+    }
   });
 }
 
@@ -191,22 +195,12 @@ export function plainFences(text: string): PlainFence[] {
   if (!text.includes("```")) return [];
   return plainBlocks(text).flatMap((b): PlainFence[] =>
     b.kind === "code" && b.fences.length === 2
-      ? [{ open: b.fences[0].n, close: b.fences[1].n, lang: b.lang, code: plainCode(b) }]
+      ? [{ open: b.fences[0].n, close: b.fences[1].n, lang: b.lang, code: joinLines(b.lines) }]
       : [],
   );
 }
 
-/** At the depth cap parseBlocks reads `>` lines as text, which leaves fences the only blocks. */
-const plainBlocks = (text: string): Block[] => parseBlocks(sourceLines(text), MAX_QUOTE_DEPTH, true);
-
-/**
- * A block's code as the HTML parser would leave it: a lone CR becomes a
- * newline and NULs go. The highlighter checks its result by parsing it, and
- * code holding either came back as different text — never coloured, and asked
- * for again on every render.
- */
-const plainCode = (b: Extract<Block, { kind: "code" }>): string =>
-  joinLines(b.lines).replace(/\r/g, "\n").replace(/\0/g, "");
+const plainBlocks = (text: string): FlatBlock[] => parseBlocks(sourceLines(text), PLAIN);
 
 // ── Fences ───────────────────────────────────────────────────────────────────
 
@@ -266,11 +260,25 @@ interface Line {
   text: string;
 }
 
-type Block =
+/** A block with no blocks inside it. */
+type FlatBlock =
   | { kind: "text"; lines: Line[] }
-  | { kind: "quote"; blocks: Block[] }
   // `fences` are the opening line and, unless it ran unclosed, the closing one.
   | { kind: "code"; lang: string | undefined; lines: Line[]; fences: Line[] };
+
+type Block = FlatBlock | { kind: "quote"; blocks: Block[] };
+
+interface ParseOptions {
+  /** Whether `>` lines make quote blocks; otherwise they are text. */
+  quotes: boolean;
+  /** What counts as a fence: any CommonMark one, or only a {@link plainFence} that closes. */
+  fences: "markdown" | "plain";
+}
+
+/** Compose-box text: everything parseBlocks knows. */
+const MARKDOWN: ParseOptions = { quotes: true, fences: "markdown" };
+/** A plain-text body, which nobody wrote as markdown: fences are its only blocks. */
+const PLAIN = { quotes: false, fences: "plain" } as const satisfies ParseOptions;
 
 const QUOTE_RE = /^ {0,3}>[ ]?(.*)$/;
 
@@ -292,28 +300,30 @@ const joinLines = (lines: Line[]): string => lines.map((l) => l.text).join("\n")
 /**
  * Group lines into text, `>` quote and fenced code blocks. `depth` is how many
  * quotes these lines already sit in; at {@link MAX_QUOTE_DEPTH} a `>` line is
- * plain text. `plain` is for text not written as markdown (see
- * {@link plainFence}).
+ * plain text.
  */
-function parseBlocks(lines: Line[], depth = 0, plain = false): Block[] {
+function parseBlocks(lines: Line[], opts: ParseOptions & { quotes: false }): FlatBlock[];
+function parseBlocks(lines: Line[], opts: ParseOptions, depth?: number): Block[];
+function parseBlocks(lines: Line[], opts: ParseOptions, depth = 0): Block[] {
   const blocks: Block[] = [];
-  const reach = plain ? closerReach(lines) : undefined;
+  const rules: FenceRules =
+    opts.fences === "plain" ? { kind: "plain", reach: closerReach(lines) } : { kind: "markdown" };
   let i = 0;
   while (i < lines.length) {
-    const code = fencedBlock(lines, i, reach);
+    const code = fencedBlock(lines, i, rules);
     if (code) {
       blocks.push(code.block);
       i = code.next;
       continue;
     }
-    if (depth < MAX_QUOTE_DEPTH && QUOTE_RE.test(lines[i].text)) {
+    if (opts.quotes && depth < MAX_QUOTE_DEPTH && QUOTE_RE.test(lines[i].text)) {
       const quoted: Line[] = [];
       for (; i < lines.length; i++) {
         const q = QUOTE_RE.exec(lines[i].text);
         if (!q) break;
         quoted.push({ n: lines[i].n, text: q[1] });
       }
-      blocks.push({ kind: "quote", blocks: parseBlocks(quoted, depth + 1, plain) });
+      blocks.push({ kind: "quote", blocks: parseBlocks(quoted, opts, depth + 1) });
       continue;
     }
     const last = blocks[blocks.length - 1];
@@ -366,19 +376,18 @@ function closerReach(lines: Line[]): number[] {
   return reach;
 }
 
-/**
- * The fenced code block opening at `lines[i]` and the index just past it, or
- * null. With `reach` (closerReach) the fence is held to {@link plainFence}.
- */
-function fencedBlock(lines: Line[], i: number, reach?: number[]): { block: Block; next: number } | null {
-  const plain = reach !== undefined;
+/** {@link ParseOptions.fences}, with what the plain rule needs to look ahead (closerReach). */
+type FenceRules = { kind: "markdown" } | { kind: "plain"; reach: number[] };
+
+/** The fenced code block opening at `lines[i]` and the index just past it, or null. */
+function fencedBlock(lines: Line[], i: number, rules: FenceRules): { block: FlatBlock; next: number } | null {
   const fence = openFence(lines[i].text);
-  if (!fence || (plain && !plainFence(fence))) return null;
-  if (plain && reach[i + 1] < fence.marker.length) return null;
+  if (!fence) return null;
+  if (rules.kind === "plain" && (!plainFence(fence) || rules.reach[i + 1] < fence.marker.length)) return null;
   let end = i + 1;
   while (end < lines.length && !closesFence(lines[end].text, fence)) end++;
   const closed = end < lines.length;
-  if (plain && !closed) return null;
+  if (rules.kind === "plain" && !closed) return null;
   const content = lines.slice(i + 1, end);
   if (!closed) {
     // Unclosed, the block runs to the end of its container (CommonMark), less
@@ -528,7 +537,7 @@ function segments(text: string): Segment[] {
       }
     }
   };
-  visit(parseBlocks(lines));
+  visit(parseBlocks(lines, MARKDOWN));
 
   // A line no block claims (a blank one dropped beside a block, one trailing an
   // unclosed fence) is blank: keep it as it was.

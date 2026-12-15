@@ -346,12 +346,19 @@ function hoist(block: Element, root: Element): void {
   }
 }
 
-/** A `<pre><code>` holding `code`, built with the DOM, as the composer sends one. */
+/**
+ * A `<pre><code>` holding `code`, built with the DOM, as the composer sends one.
+ *
+ * The code goes in as the HTML parser would leave it: a lone CR becomes a
+ * newline and NULs go. The highlighter checks its result by parsing it, and
+ * code holding either came back as different text: never coloured, and asked
+ * for again on every render.
+ */
 function codeBlock(lang: string | undefined, code: string): HTMLPreElement {
   const pre = document.createElement("pre");
   const el = document.createElement("code");
   if (lang) el.className = `language-${lang}`;
-  el.textContent = code;
+  el.textContent = code.replace(/\r/g, "\n").replace(/\0/g, "");
   pre.appendChild(el);
   return pre;
 }

@@ -520,13 +520,6 @@ describe("splitFencedCode", () => {
     ]);
   });
 
-  // As the HTML parser would: the highlighter checks its output by parsing it.
-  it("turns a lone CR in code into a newline and drops NULs", () => {
-    expect(splitFencedCode("```\ncopying 10%\rcopying 100%\0\n```")).toEqual([
-      { kind: "code", lang: undefined, text: "copying 10%\ncopying 100%" },
-    ]);
-  });
-
   // `.` doesn't match these, and a fence pattern that failed on one retried
   // every shorter run: ~2 s for this line, on every render of the message.
   it.each([["U+2028", "\u2028"], ["U+2029", "\u2029"], ["a lone CR", "\r"]])(
