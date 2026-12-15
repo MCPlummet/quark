@@ -2431,12 +2431,15 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
   `org.webkitgtk.WebKit.custom-pasteboard-data`, the type WebKit adds to
   everything a page writes and no file manager offers. That check still holds
   if a clipboard manager takes over a page's list after Quark lets go of it.
-  When the list is read over X11, it is also refused while one of Quark's own
-  windows owns X `CLIPBOARD` (GDK's `selection_owner_get`). That check is
-  X11-only. Under Xwayland the compositor hands X `CLIPBOARD` back only when an
-  X11 window gains focus. So a copy another app makes while Quark keeps focus
-  (a KDE Connect share, a clipboard manager) still names Quark as the X owner.
-  The Wayland read, which sees that copy, must not trust the stale answer. A
+  The list is read over Wayland's data-control protocol when the session and the
+  compositor offer it, else over X11. That holds on GDK's default X11 backend
+  too, which is why `main.rs` sets `GDK_BACKEND` but leaves `WAYLAND_DISPLAY`
+  alone. A read is also refused while Quark owns the selection itself (GDK's
+  `selection_owner_get`): the X11 read whenever it does, the Wayland read only
+  when GDK runs on Wayland. GDK's X11 answer can be stale for Wayland. Under
+  Xwayland the compositor takes X `CLIPBOARD` back only when an X11 window gains
+  focus, so a copy another app makes while Quark keeps focus (a KDE Connect
+  share, a clipboard manager) still names Quark as the X owner. A
   refused read behaves like a clipboard with no file list: the text pastes as
   text.
 - **Dropping.** Files dropped anywhere on the window attach to the open room.
