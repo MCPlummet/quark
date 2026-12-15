@@ -4011,19 +4011,19 @@ pub async fn open_external_url(
     // handlers must never make it to `shell().open`. (`matrix:`/`mxc:` survive
     // HTML sanitization but aren't externally openable resources, so they're
     // dropped here too.)
-    let scheme = url::Url::parse(&url)
-        .map_err(|_| "Invalid URL".to_string())?
-        .scheme()
-        .to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp" | "magnet") {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "mailto" | "ftp" | "magnet") {
         return Err(format!("refusing to open URL with scheme '{scheme}'"));
     }
+    // What was checked is what gets opened, not the string it was parsed from.
+    let url = parsed.to_string();
 
     // `[links] browser` takes web links on desktop; `mailto:` and `magnet:`
     // belong to whatever the OS has registered for them, not a browser. A
     // browser that fails to start falls back to the default rather than
     // swallowing the click.
-    if cfg!(desktop) && matches!(scheme.as_str(), "http" | "https") {
+    if cfg!(desktop) && matches!(scheme, "http" | "https") {
         let browser = config_state
             .lock()
             .map_err(|_| "App config lock poisoned")?
@@ -4031,15 +4031,17 @@ pub async fn open_external_url(
             .browser
             .clone();
         if !browser.trim().is_empty() {
-            match crate::browsers::open_with(&browser, &url) {
+            let link = url.clone();
+            let opened = tauri::async_runtime::spawn_blocking(move || crate::browsers::open_with(&browser, &link)).await;
+            match opened.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(()) => return Ok(()),
                 Err(e) => tracing::warn!("{e}; opening the link with the system default"),
             }
         }
     }
 
-    // The plugin's handler would inherit Quark's LD_LIBRARY_PATH; see
-    // `desktop_open`.
+    // The plugin's handler would inherit Quark's own environment; see
+    // `child_env`.
     #[cfg(target_os = "linux")]
     {
         let _ = app_handle;

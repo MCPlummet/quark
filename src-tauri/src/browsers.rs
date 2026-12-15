@@ -7,8 +7,9 @@
 //! placeholder for a browser that wants it somewhere else
 //! (`flatpak run org.mozilla.firefox %u`).
 //!
-//! The settings dialog offers the browsers [`detect`] finds as presets, so most
-//! people never type a command: on Linux those are known binaries on `PATH`, on
+//! The settings dialog offers the browsers [`detect`] finds, and stores only
+//! those; any other command is written in `config.toml` or `quarkrc`. So most
+//! people never type one: on Linux those are known binaries on `PATH`, on
 //! macOS known apps in `/Applications` (opened with `open -a`), on Windows known
 //! install paths. Mobile has no choice to make: the OS owns link handling.
 
@@ -58,16 +59,17 @@ pub fn split_command(command: &str) -> Vec<String> {
 }
 
 /// The argv to run for `url` under `command`, or None when the command is
-/// blank (the system default applies). The URL replaces every `%u`, or is
-/// appended when there is none.
+/// blank (the system default applies). The URL replaces every `%u` (or `%U`,
+/// which Chromium's `.desktop` files use), or is appended when there is none.
 pub fn argv_for(command: &str, url: &str) -> Option<Vec<String>> {
     let mut args = split_command(command);
     if args.is_empty() {
         return None;
     }
-    if args.iter().any(|a| a.contains("%u")) {
+    if args.iter().any(|a| a.contains("%u") || a.contains("%U")) {
         for a in &mut args {
-            *a = a.replace("%u", url);
+            // The placeholders first: the URL itself may hold a `%U`.
+            *a = a.replace("%U", "%u").replace("%u", url);
         }
     } else {
         args.push(url.to_string());
@@ -77,22 +79,22 @@ pub fn argv_for(command: &str, url: &str) -> Option<Vec<String>> {
 
 /// Launch `url` with the configured browser command.
 ///
-/// The child is reaped on a thread of its own: a browser that hands the URL to
-/// an instance already running exits at once, and an unreaped exit would sit
-/// as a zombie for the rest of the session.
+/// macOS's `open` is waited for. It starts whatever it is asked to open and
+/// exits at once, and its exit code is the only sign that the app is gone.
+/// Anything else may be the browser itself, running until its window closes.
 pub fn open_with(command: &str, url: &str) -> Result<(), String> {
     let argv = argv_for(command, url).ok_or("no browser command")?;
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("couldn't start `{}`: {e}", argv[0]))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]).stderr(std::process::Stdio::null());
+    if cfg!(target_os = "macos") && argv[0] == "open" {
+        crate::child_env::restore(&mut cmd);
+        return match cmd.status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("`{command}` failed ({status})")),
+            Err(e) => Err(format!("couldn't start `open`: {e}")),
+        };
+    }
+    crate::child_env::spawn_detached(cmd).map_err(|e| format!("couldn't start `{}`: {e}", argv[0]))
 }
 
 /// Browsers installed on this machine, in a fixed order. Empty on mobile.
@@ -166,8 +168,9 @@ fn detect_mac_apps() -> Vec<Browser> {
         roots.push(std::path::PathBuf::from(home).join("Applications"));
     }
     APPS.iter()
+        // Single quotes: in `quarkrc` a double one after a space starts a comment.
         .filter(|app| roots.iter().any(|r| r.join(format!("{app}.app")).is_dir()))
-        .map(|app| Browser { name: (*app).into(), command: format!("open -a \"{app}\"") })
+        .map(|app| Browser { name: (*app).into(), command: format!("open -a '{app}'") })
         .collect()
 }
 
@@ -224,6 +227,11 @@ mod tests {
             argv_for("flatpak run org.mozilla.firefox %u --new-tab", "https://a.example").unwrap(),
             vec!["flatpak", "run", "org.mozilla.firefox", "https://a.example", "--new-tab"],
         );
+    }
+
+    #[test]
+    fn the_desktop_files_capital_placeholder_works_too() {
+        assert_eq!(argv_for("chromium %U", "https://a.example/%U").unwrap(), vec!["chromium", "https://a.example/%U"]);
     }
 
     #[test]

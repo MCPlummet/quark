@@ -6,6 +6,7 @@
 
 pub mod apns;
 pub mod browsers;
+pub mod child_env;
 pub mod clipboard_files;
 pub mod commands;
 pub mod config;
@@ -75,12 +76,12 @@ pub fn run() {
         // frame in software on the web process's main thread, which makes
         // scrolling and typing lag. An explicit value always wins.
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && has_nvidia_gpu() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            child_env::set_for_quark("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
         // Hardware video decoders (VA-API / NVDEC) in WebKit's GStreamer pipeline
         // corrupt frames on seek/replay; derank them to NONE so the reliable
         // software decoders (avdec_*, from gst-libav) handle playback instead.
-        std::env::set_var(
+        child_env::set_for_quark(
             "GST_PLUGIN_FEATURE_RANK",
             "vah264dec:NONE,vah265dec:NONE,vavp8dec:NONE,vavp9dec:NONE,vaav1dec:NONE,vaapih264dec:NONE,vaapih265dec:NONE,vaapivp8dec:NONE,vaapivp9dec:NONE,nvh264dec:NONE,nvh265dec:NONE,nvvp8dec:NONE,nvvp9dec:NONE,nvav1dec:NONE",
         );
