@@ -527,6 +527,18 @@ describe("splitFencedCode", () => {
     ]);
   });
 
+  // `.` doesn't match these, and a fence pattern that failed on one retried
+  // every shorter run: ~2 s for this line, on every render of the message.
+  it.each([["U+2028", "\u2028"], ["U+2029", "\u2029"], ["a lone CR", "\r"]])(
+    "reads a long backtick line ending in %s in linear time",
+    (_label, end) => {
+      const text = "`".repeat(60_000) + end + "x";
+      const start = performance.now();
+      expect(splitFencedCode(text)).toEqual([{ kind: "text", text }]);
+      expect(performance.now() - start).toBeLessThan(200);
+    },
+  );
+
   it("reads CRLF line endings", () => {
     expect(splitFencedCode("a\r\n```js\r\nlet x;\r\n```")).toEqual([
       { kind: "text", text: "a" },

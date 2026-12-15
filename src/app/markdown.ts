@@ -217,7 +217,11 @@ const plainCode = (b: Extract<Block, { kind: "code" }>): string =>
  */
 const LANG_RE = /^[\w+#.-]+$/;
 
-const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+// The info string is `[\s\S]*`, not `.*`: `.` stops at U+2028, U+2029 and a lone
+// CR, which a line here can hold. Failing at one made the match retry every
+// shorter run of backticks, so a line of 32 000 of them took most of a second,
+// on every render of the message.
+const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})([\s\S]*)$/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
 interface Fence {
