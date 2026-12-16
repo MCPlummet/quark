@@ -1,5 +1,5 @@
-// Rendering a message body: the `formatted_body` HTML path and the MSC2530
-// media caption that sits beneath an image.
+// Rendering a message body: the `formatted_body` HTML path, the plain-text
+// path, and the MSC2530 media caption that sits beneath an image.
 //
 // Neither belongs to Timeline or ThreadView — both surfaces render both, and
 // while these lived in Timeline the thread panels imported one of them across a
@@ -8,7 +8,9 @@
 // rather than on whichever one the author had open.
 
 import { appendLinkifiedText, decorateMessageLinks } from "../app/links.js";
-import { highlightCodeBlocks } from "./code_highlight.js";
+import { splitFencedCode } from "../app/markdown.js";
+import { highlightCodeBlocks, MAX_BLOCKS_PER_BODY } from "./code_highlight.js";
+import { codeBlock, repairTextFences } from "./text_fences.js";
 
 /** HTML whitespace (not `\s`, which would also take a deliberate U+00A0). */
 const WHITESPACE_ONLY = /^[ \t\n\f\r]*$/;
@@ -66,8 +68,11 @@ export function setupSpoilers(container: HTMLElement): void {
  * that list out of the CSS. Code blocks are syntax-highlighted here too, so
  * every surface gets it: synchronously when the same text was highlighted
  * before, otherwise a moment later, off the main thread (code_highlight.ts).
+ *
+ * `plainBody`, the event's plain `body`, lets fenced code the HTML shows as
+ * text become code blocks (repairTextFences, text_fences.ts).
  */
-export function renderFormattedBody(el: HTMLElement, html: string): void {
+export function renderFormattedBody(el: HTMLElement, html: string, plainBody?: string): void {
   // In production this must be sanitized server-side or with DOMPurify; for the
   // UI shell we accept pre-trusted HTML.
   el.innerHTML = html;
@@ -78,6 +83,7 @@ export function renderFormattedBody(el: HTMLElement, html: string): void {
       img.removeAttribute("src");
     }
   }
+  if (plainBody !== undefined) repairTextFences(el, html, plainBody);
   el.classList.add("message-html");
   // Bodies are `white-space: pre-wrap`, so the newline other clients put
   // between block tags renders as a blank line. Element sends
@@ -103,19 +109,51 @@ export function renderFormattedBody(el: HTMLElement, html: string): void {
 }
 
 /**
+ * Render a message with no `formatted_body`: its text, linkified, with any
+ * top-level ``` fences drawn as code blocks.
+ *
+ * The fences are for messages written as code but sent as plain text — every
+ * one Quark sent before it had fence support, and what bots and bridges still
+ * send. Nothing else in the text is read as markdown (see splitFencedCode):
+ * plain text isn't markdown, but a fence says what it is plainly enough. The
+ * blocks are built with the DOM, never HTML, as the same
+ * `<pre><code class="language-…">` the composer sends, so they look and
+ * highlight the same. A body with more fences than MAX_BLOCKS_PER_BODY is left
+ * as text, so one message can't turn into thousands of elements.
+ */
+export function renderPlainBody(el: HTMLElement, text: string): void {
+  el.replaceChildren();
+  const pieces = splitFencedCode(text);
+  const blocks = pieces.filter((p) => p.kind === "code").length;
+  if (blocks === 0 || blocks > MAX_BLOCKS_PER_BODY) {
+    el.classList.remove("message-html");
+    appendLinkifiedText(el, text);
+    return;
+  }
+  // The code-block styles are scoped to it, as for an HTML body.
+  el.classList.add("message-html");
+  for (const piece of pieces) {
+    if (piece.kind === "text") {
+      appendLinkifiedText(el, piece.text);
+      continue;
+    }
+    el.appendChild(codeBlock(piece.lang, piece.text));
+  }
+  void highlightCodeBlocks(el);
+}
+
+/**
  * Render a text message's body into `el`, replacing what was there: its
- * `formatted_body` HTML when it has one, else the linkified plain body. Every
- * surface that draws message text — the timeline, both thread panels, and an
- * edit landing on any of them — goes through here, so they agree on what
- * counts as an emoji-only message.
+ * `formatted_body` HTML when it has one (with fences sent as text repaired
+ * from the plain body, see repairTextFences), else the linkified plain body
+ * with its fences drawn as code blocks (renderPlainBody). Every surface that
+ * draws message text — the timeline, both thread panels, and an edit landing
+ * on any of them — goes through here, so they agree on what is code and on
+ * what counts as an emoji-only message.
  */
 export function renderMessageText(el: HTMLElement, body: string, htmlBody?: string): void {
-  if (htmlBody) {
-    renderFormattedBody(el, htmlBody);
-  } else {
-    el.textContent = "";
-    appendLinkifiedText(el, body);
-  }
+  if (htmlBody) renderFormattedBody(el, htmlBody, body);
+  else renderPlainBody(el, body);
   // Shown at the theme's emoji.size — see .message-body--emoji-only.
   el.classList.toggle("message-body--emoji-only", isEmojiOnly(el));
 }
@@ -188,7 +226,7 @@ export function appendCaption(
   const el = document.createElement("div");
   el.className = `${bodyClass} message__image-caption`;
   if (captionHtml) {
-    renderFormattedBody(el, captionHtml);
+    renderFormattedBody(el, captionHtml, caption);
   } else {
     el.textContent = caption;
   }

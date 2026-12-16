@@ -46,7 +46,11 @@ export interface MarkdownOptions {
   resolveEmoji?: (shortcode: string) => string | undefined;
 }
 
-const SHORTCODE_RE = /:([a-zA-Z0-9_+-]+):/g;
+/** What a custom-emoji shortcode's name may hold, between its colons. */
+const SHORTCODE_NAME = "[a-zA-Z0-9_+-]+";
+const SHORTCODE_RE = new RegExp(`:(${SHORTCODE_NAME}):`, "g");
+/** A whole `:shortcode:`: the alt this formatter gives a custom emoji's image. */
+export const SHORTCODE_ALT_RE = new RegExp(`^:${SHORTCODE_NAME}:$`);
 
 // Sentinel that brackets a stashed fragment (a resolved custom emoji, a code
 // span). A NUL byte never appears in user text, isn't a regex metacharacter,
@@ -97,7 +101,7 @@ const escapeAttr = (s: string): string => escapeText(s).replace(/"/g, "&quot;");
  */
 export function markdownToHtml(text: string, opts: MarkdownOptions = {}): string | undefined {
   const st: RenderState = { resolveEmoji: opts.resolveEmoji, stash: [], markup: false };
-  const html = renderBlocks(parseBlocks(sourceLines(text)), st);
+  const html = renderBlocks(parseBlocks(sourceLines(text), MARKDOWN), st);
   if (!st.markup) return undefined;
 
   // Restore stashed fragments as raw HTML. Newlines were already turned into
@@ -149,6 +153,59 @@ export function insideCodeFence(text: string, caret: number = text.length): bool
   return fence !== null;
 }
 
+/** A piece of a plain-text body: prose as written, or a fenced code block's content. */
+export type FencedPiece =
+  | { kind: "text"; text: string }
+  | { kind: "code"; lang: string | undefined; text: string };
+
+/**
+ * Cut a plain-text body at its top-level fenced code blocks, for the timeline
+ * to draw them as code. Messages Quark sent before it had fence support went
+ * out as plain text with their ``` lines in them, and bots and bridges still
+ * send them that way. The fence rules are markdownToHtml's, held to what
+ * someone typing code into plain text writes (see plainFence), including the
+ * dropped blank line beside a block, and nothing else is parsed: a plain body
+ * isn't markdown, so `>` quotes and `**` stay as typed. Prose comes back as
+ * written, joined with "\n"; code blocks stop it, so no piece starts or ends on
+ * the newline beside one.
+ */
+export function splitFencedCode(text: string): FencedPiece[] {
+  if (!text.includes("```")) return [{ kind: "text", text }];
+  return plainBlocks(text).flatMap((b): FencedPiece[] => {
+    switch (b.kind) {
+      case "code":
+        return [{ kind: "code", lang: b.lang, text: joinLines(b.lines) }];
+      case "text":
+        // Empty once the blank line it was is dropped.
+        return b.lines.length > 0 ? [{ kind: "text", text: joinLines(b.lines) }] : [];
+    }
+  });
+}
+
+/** Where a fenced block plain text means as code sits: its fence lines, by index. */
+export interface PlainFence {
+  open: number;
+  close: number;
+  lang: string | undefined;
+  code: string;
+}
+
+/**
+ * The fenced blocks plain text means as code (see plainFence), with the line
+ * indices of their opening and closing fences — what lets the renderer find
+ * the same fences in HTML that shows them as text, and swap in the code.
+ */
+export function plainFences(text: string): PlainFence[] {
+  if (!text.includes("```")) return [];
+  return plainBlocks(text).flatMap((b): PlainFence[] =>
+    b.kind === "code" && b.fences.length === 2
+      ? [{ open: b.fences[0].n, close: b.fences[1].n, lang: b.lang, code: joinLines(b.lines) }]
+      : [],
+  );
+}
+
+const plainBlocks = (text: string): FlatBlock[] => parseBlocks(sourceLines(text), PLAIN);
+
 // ── Fences ───────────────────────────────────────────────────────────────────
 
 /**
@@ -158,7 +215,11 @@ export function insideCodeFence(text: string, caret: number = text.length): bool
  */
 const LANG_RE = /^[\w+#.-]+$/;
 
-const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+// The info string is `[\s\S]*`, not `.*`: `.` stops at U+2028, U+2029 and a lone
+// CR, which a line here can hold. Failing at one made the match retry every
+// shorter run of backticks, so a line of 32 000 of them took most of a second,
+// on every render of the message.
+const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})([\s\S]*)$/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
 interface Fence {
@@ -167,6 +228,8 @@ interface Fence {
   /** Spaces before the opener; up to this many are stripped from each content line. */
   indent: number;
   lang: string | undefined;
+  /** The info string, trimmed: `lang` when it is one plausible language name. */
+  info: string;
 }
 
 /** The fence a line opens, or null if it opens none. */
@@ -178,8 +241,9 @@ function openFence(line: string): Fence | null {
   // keeps a one-line ```like this``` from opening a block that swallows the
   // rest of the message.
   if (marker[0] === "`" && info.includes("`")) return null;
-  const word = info.trim().split(/\s+/)[0];
-  return { marker, indent: indent.length, lang: LANG_RE.test(word) ? word : undefined };
+  const trimmed = info.trim();
+  const word = trimmed.split(/\s+/)[0];
+  return { marker, indent: indent.length, lang: LANG_RE.test(word) ? word : undefined, info: trimmed };
 }
 
 /** Whether a line closes `fence`. A would-be closer with an info string is content. */
@@ -200,11 +264,25 @@ interface Line {
   text: string;
 }
 
-type Block =
+/** A block with no blocks inside it. */
+type FlatBlock =
   | { kind: "text"; lines: Line[] }
-  | { kind: "quote"; blocks: Block[] }
   // `fences` are the opening line and, unless it ran unclosed, the closing one.
   | { kind: "code"; lang: string | undefined; lines: Line[]; fences: Line[] };
+
+type Block = FlatBlock | { kind: "quote"; blocks: Block[] };
+
+interface ParseOptions {
+  /** Whether `>` lines make quote blocks; otherwise they are text. */
+  quotes: boolean;
+  /** What counts as a fence: any CommonMark one, or only a {@link plainFence} that closes. */
+  fences: "markdown" | "plain";
+}
+
+/** Compose-box text: everything parseBlocks knows. */
+const MARKDOWN: ParseOptions = { quotes: true, fences: "markdown" };
+/** A plain-text body, which nobody wrote as markdown: fences are its only blocks. */
+const PLAIN = { quotes: false, fences: "plain" } as const satisfies ParseOptions;
 
 const QUOTE_RE = /^ {0,3}>[ ]?(.*)$/;
 
@@ -228,24 +306,28 @@ const joinLines = (lines: Line[]): string => lines.map((l) => l.text).join("\n")
  * quotes these lines already sit in; at {@link MAX_QUOTE_DEPTH} a `>` line is
  * plain text.
  */
-function parseBlocks(lines: Line[], depth = 0): Block[] {
+function parseBlocks(lines: Line[], opts: ParseOptions & { quotes: false }): FlatBlock[];
+function parseBlocks(lines: Line[], opts: ParseOptions, depth?: number): Block[];
+function parseBlocks(lines: Line[], opts: ParseOptions, depth = 0): Block[] {
   const blocks: Block[] = [];
+  const rules: FenceRules =
+    opts.fences === "plain" ? { kind: "plain", reach: closerReach(lines) } : { kind: "markdown" };
   let i = 0;
   while (i < lines.length) {
-    const code = fencedBlock(lines, i);
+    const code = fencedBlock(lines, i, rules);
     if (code) {
       blocks.push(code.block);
       i = code.next;
       continue;
     }
-    if (depth < MAX_QUOTE_DEPTH && QUOTE_RE.test(lines[i].text)) {
+    if (opts.quotes && depth < MAX_QUOTE_DEPTH && QUOTE_RE.test(lines[i].text)) {
       const quoted: Line[] = [];
       for (; i < lines.length; i++) {
         const q = QUOTE_RE.exec(lines[i].text);
         if (!q) break;
         quoted.push({ n: lines[i].n, text: q[1] });
       }
-      blocks.push({ kind: "quote", blocks: parseBlocks(quoted, depth + 1) });
+      blocks.push({ kind: "quote", blocks: parseBlocks(quoted, opts, depth + 1) });
       continue;
     }
     const last = blocks[blocks.length - 1];
@@ -255,23 +337,61 @@ function parseBlocks(lines: Line[], depth = 0): Block[] {
   }
 
   // Drop the one blank line separating a text run from an adjacent quote or
-  // code block: the block's own edges already break the line.
+  // code block: the block's own edges already break the line. A line of only
+  // spaces or tabs is blank too — it looks the same in the editor, and left in,
+  // it showed as an extra line beside the block.
   const isBlock = (b: Block | undefined): boolean => b !== undefined && b.kind !== "text";
+  const isBlank = (line: Line | undefined): boolean => line !== undefined && /^[ \t]*$/.test(line.text);
   blocks.forEach((b, j) => {
     if (b.kind !== "text") return;
-    if (isBlock(blocks[j - 1]) && b.lines[0]?.text === "") b.lines.shift();
-    if (isBlock(blocks[j + 1]) && b.lines[b.lines.length - 1]?.text === "") b.lines.pop();
+    if (isBlock(blocks[j - 1]) && isBlank(b.lines[0])) b.lines.shift();
+    if (isBlock(blocks[j + 1]) && isBlank(b.lines[b.lines.length - 1])) b.lines.pop();
   });
   return blocks;
 }
 
+/**
+ * Whether `fence` opens a block in text that wasn't written as markdown: a
+ * plain-text body, where the sender's client took nothing as formatting.
+ * Fences there are what someone typed to mean code, and the sure sign of that
+ * is the composer convention — backticks, then nothing or one language name.
+ * Anything else on the line is the sender's prose (``` go here and paste
+ * this:), which the markdown rule would hide as an info string, and a tilde
+ * line is as often an underline or a separator (`~~~ news ~~~`). The block
+ * must close, too: an opener left open would box the rest of a message nobody
+ * marked up.
+ */
+function plainFence(fence: Fence): boolean {
+  return fence.marker[0] === "`" && (fence.info === "" || fence.info === fence.lang);
+}
+
+/**
+ * For each line, the longest backtick fence closing on it or after it (0 for
+ * none) — so a plain fence that must close can tell at once that it can't.
+ * Without it each such opener scanned to the end of the text: a 60 KB body of
+ * ``````a` lines took ~1.4 s, on every render.
+ */
+function closerReach(lines: Line[]): number[] {
+  const reach = new Array<number>(lines.length + 1).fill(0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = FENCE_CLOSE_RE.exec(lines[i].text);
+    reach[i] = Math.max(reach[i + 1], m && m[1][0] === "`" ? m[1].length : 0);
+  }
+  return reach;
+}
+
+/** {@link ParseOptions.fences}, with what the plain rule needs to look ahead (closerReach). */
+type FenceRules = { kind: "markdown" } | { kind: "plain"; reach: number[] };
+
 /** The fenced code block opening at `lines[i]` and the index just past it, or null. */
-function fencedBlock(lines: Line[], i: number): { block: Block; next: number } | null {
+function fencedBlock(lines: Line[], i: number, rules: FenceRules): { block: FlatBlock; next: number } | null {
   const fence = openFence(lines[i].text);
   if (!fence) return null;
+  if (rules.kind === "plain" && (!plainFence(fence) || rules.reach[i + 1] < fence.marker.length)) return null;
   let end = i + 1;
   while (end < lines.length && !closesFence(lines[end].text, fence)) end++;
   const closed = end < lines.length;
+  if (rules.kind === "plain" && !closed) return null;
   const content = lines.slice(i + 1, end);
   if (!closed) {
     // Unclosed, the block runs to the end of its container (CommonMark), less
@@ -421,7 +541,7 @@ function segments(text: string): Segment[] {
       }
     }
   };
-  visit(parseBlocks(lines));
+  visit(parseBlocks(lines, MARKDOWN));
 
   // A line no block claims (a blank one dropped beside a block, one trailing an
   // unclosed fence) is blank: keep it as it was.
