@@ -49,6 +49,38 @@ pub fn init_startup_time() {
     let _ = STARTUP_TIME_MS.set(now);
 }
 
+/// Wall-clock time (ms since UNIX epoch) below which a re-delivered event is
+/// catch-up, zero until a sync starts over mid-session.
+///
+/// The same reasoning as [`STARTUP_TIME_MS`], for a sync session that does not
+/// resume where the last one stopped — a Sliding Sync connection the server
+/// forgot, or a switch of protocol (see `matrix::sync`). The new session
+/// re-sends each room's latest events, and those from before the last
+/// successful sync were delivered then. Without this floor, every one of them
+/// not notified then would notify now: a burst of stale notifications for rooms
+/// the user has already been through.
+static CATCH_UP_FLOOR_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Treat events sent before `at_ms` as catch-up from here on. Only ever raises
+/// the floor.
+pub fn raise_catch_up_floor(at_ms: u64) {
+    CATCH_UP_FLOOR_MS.fetch_max(at_ms, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Whether an event sent at `timestamp` predates what this session treats as
+/// new: app startup, or the floor a sync that started over set.
+pub(crate) fn is_catch_up(timestamp: u64) -> bool {
+    catch_up_given(
+        timestamp,
+        STARTUP_TIME_MS.get().copied().unwrap_or(0),
+        CATCH_UP_FLOOR_MS.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+fn catch_up_given(timestamp: u64, startup_ms: u64, floor_ms: u64) -> bool {
+    timestamp < startup_ms.max(floor_ms)
+}
+
 /// Event IDs already surfaced as an OS notification, newest at the back.
 /// Bounded to the most recent [`MAX_NOTIFIED_IDS`] entries.
 static NOTIFIED_EVENT_IDS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -274,11 +306,8 @@ async fn maybe_notify(
         .and_then(|w: tauri::WebviewWindow| w.is_focused().ok())
         .unwrap_or(false);
     // Skip messages whose server timestamp predates app startup — those come
-    // from the initial catch-up sync.
-    let pre_startup = STARTUP_TIME_MS
-        .get()
-        .map(|&start_ms| timeline_event.timestamp < start_ms)
-        .unwrap_or(false);
+    // from the initial catch-up sync — or a sync connection that started over.
+    let pre_startup = is_catch_up(timeline_event.timestamp);
 
     let Some(config) = app
         .try_state::<Mutex<NotificationConfig>>()
@@ -756,6 +785,19 @@ pub fn emit_room_list_changed(app_handle: &tauri::AppHandle) {
 mod tests {
     use super::*;
     use serde_json;
+
+    #[test]
+    fn a_sync_that_starts_over_makes_only_its_replay_catch_up() {
+        let (startup, last_synced) = (1_000, 5_000);
+        // Before launch: catch-up whatever the floor says.
+        assert!(catch_up_given(999, startup, 0));
+        // Since launch, with no restart: news.
+        assert!(!catch_up_given(3_000, startup, 0));
+        // A restart's replay from before the last sync is catch-up; what
+        // arrived after it was never delivered, and is still news.
+        assert!(catch_up_given(3_000, startup, last_synced));
+        assert!(!catch_up_given(6_000, startup, last_synced));
+    }
 
     // ── Push handoff ownership ────────────────────────────────────────────────
 

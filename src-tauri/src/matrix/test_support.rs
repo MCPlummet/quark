@@ -82,6 +82,30 @@ impl TestHomeserver {
             .await
     }
 
+    /// Answer Sliding Sync requests with `body` until the guard drops.
+    pub async fn mount_sliding_sync(&self, body: Value) -> wiremock::MockGuard {
+        Mock::given(method("POST"))
+            .and(path(SLIDING_SYNC_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount_as_scoped(&self.server)
+            .await
+    }
+
+    /// The bodies of the Sliding Sync requests received so far, oldest first.
+    pub async fn sliding_sync_requests(&self) -> Vec<(wiremock::Request, Value)> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path() == SLIDING_SYNC_PATH)
+            .map(|r| {
+                let body = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+                (r, body)
+            })
+            .collect()
+    }
+
     /// Answer `GET /hierarchy` for `space` with `status` and `body`.
     ///
     /// Matched by suffix: the SDK picks the stable `v1` path or MSC2946's
@@ -150,4 +174,34 @@ pub fn joined_rooms(rooms: &[(&str, Vec<Value>)]) -> Value {
 /// The `m.room.create` that makes a room a space.
 pub fn space_create() -> Value {
     state_event("m.room.create", "", ME, json!({ "creator": ME, "type": "m.space" }))
+}
+
+/// Where the SDK sends Sliding Sync requests (MSC4186's unstable endpoint).
+pub const SLIDING_SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+
+/// A Sliding Sync response at position `pos` carrying each
+/// `(room ID, required state)` as a newly sent room, and `global_account_data`
+/// in the account-data extension.
+pub fn sliding_rooms(pos: &str, rooms: &[(&str, Vec<Value>)], global_account_data: Vec<Value>) -> Value {
+    let rooms: serde_json::Map<String, Value> = rooms
+        .iter()
+        .map(|(id, state)| {
+            (
+                id.to_string(),
+                json!({
+                    "initial": true,
+                    "required_state": state,
+                    "timeline": [],
+                    "joined_count": 1,
+                    "invited_count": 0,
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "pos": pos,
+        "lists": { crate::matrix::sync::sliding::LIST_NAME: { "count": rooms.len() } },
+        "rooms": rooms,
+        "extensions": { "account_data": { "global": global_account_data, "rooms": {} } },
+    })
 }

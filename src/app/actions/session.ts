@@ -74,10 +74,10 @@ async function _loadOwnProfile(): Promise<void> {
  *
  * Rationale: on first login the backend `start_sync` has only just been
  * spawned and the long-poll sync hasn't returned any rooms yet. Calling
- * refreshRooms() once at this point gets an empty list. The matrix-sdk
- * sync loop runs internally and exits the `Ok(_)` arm of our Rust loop
- * rarely — so the EVENT_CONNECTED frontend listener can't be relied on
- * for the initial population on slower mobile networks.
+ * refreshRooms() once at this point gets an empty list. The backend emits
+ * EVENT_CONNECTED after the first response, which refreshes too; this poll is
+ * the safety net for a first sync slow enough that the event and the room
+ * cache race on slower mobile networks.
  *
  * We poll instead, backing off as we go: tight 500ms ticks early (fast networks
  * land rooms in a second or two), then easing off so a slow first sync — common

@@ -853,6 +853,12 @@ async fn await_warm_handoff(room_id: &str, event_id: &str, budget: std::time::Du
 static WARM_SYNC_COMPLETIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Held by every test that bumps or counts `WARM_SYNC_COMPLETIONS` — the
+/// warm-loop tests in `matrix::sync` among them — so one test's completions
+/// can't satisfy another's wait.
+#[cfg(test)]
+pub(crate) static COMPLETION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Woken on every warm-loop completion, for a wake waiting on a restarted loop.
 static WARM_SYNC_PROGRESSED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -1043,6 +1049,10 @@ struct Collector {
     /// re-delivering history, which costs the homeserver and the battery even
     /// when the read-marker filter stops it reaching the user.
     span: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Events sent before this (ms since the epoch) are replay, not news: set
+    /// when the sync started over (see `matrix::sync`) to the last time this
+    /// session synced, since everything before then was delivered already.
+    catch_up_floor: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The latest of several candidate marker timestamps.
@@ -1284,8 +1294,6 @@ async fn wake_sync(
     config: crate::notifications::NotificationConfig,
     out: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::NotificationSpec>>>,
 ) -> Result<(), String> {
-    use matrix_sdk::config::SyncSettings;
-
     // Only one party syncs on a client at a time. When the app's client is the
     // one handed back, a warm loop started while this wake runs waits for its
     // turn instead of flushing E2EE requests alongside it. Held until this
@@ -1294,6 +1302,7 @@ async fn wake_sync(
 
     let suppressed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let span: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>> = Default::default();
+    let catch_up_floor = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Held until this function returns, at which point the handlers come off
     // the client again — see `register_collectors`.
     let _collectors = register_collectors(
@@ -1304,67 +1313,11 @@ async fn wake_sync(
             read_markers: Default::default(),
             suppressed: suppressed.clone(),
             span: span.clone(),
+            catch_up_floor: catch_up_floor.clone(),
         },
     );
 
-    // `timeout(0)` asks the homeserver to answer with whatever it has instead of
-    // long-polling. The push already told us there is something there, and a
-    // long poll on a woken device is battery spent waiting for nothing.
-    //
-    // The filter must match the warm loop's exactly. A sync token is produced
-    // under a filter, and presenting it under a different one makes the server
-    // re-send a chunk of each room's history: syncing unfiltered here pulled 274
-    // events spanning six months, every wake that followed a warm sync.
-    // Whether this wake resumes or starts over is worth an initial sync's
-    // traffic and is invisible from outside: the read-marker filter renders
-    // zero either way. Logged as a short fingerprint — the token is not a
-    // secret, but it is long and only its identity matters here.
-    let token_before = crate::matrix::client::stored_sync_token(client).await;
-    tracing::info!("Push wake starting from sync token: {}", describe_token(&token_before));
-
-    let mut settings = SyncSettings::default()
-        .timeout(std::time::Duration::from_secs(0))
-        .filter(crate::matrix::client::sync_filter().into())
-        .set_presence(matrix_sdk::ruma::presence::PresenceState::Unavailable);
-
-    // Pass the stored token explicitly rather than trusting the client to have
-    // loaded it into memory. `sync_once` falls back to an *initial* sync when
-    // its in-memory token is unset — a silent, 2.6 MiB difference that looks
-    // identical from the outside once the read-marker filter drops the result.
-    // The token on disk is the authoritative one; if it exists, say so.
-    if let Some(token) = token_before.clone() {
-        settings = settings.token(token);
-    }
-    let response = client
-        .sync_once(settings)
-        .await
-        .map_err(|e| format!("Push sync failed: {e}"))?;
-    // What the warm loop does with every response. This sync advances the
-    // stored token, so the warm loop will never see this response itself.
-    crate::matrix::room_list_watch::apply_sync_response(client, &response, app_handle()).await;
-
-    // A room comes back `limited` when the server could not give a delta and
-    // resent a chunk of timeline instead. One or two is ordinary; all of them
-    // means this wake did an initial-sync's worth of work, which the
-    // read-marker filter would hide by dropping every event it produced.
-    let limited = response.rooms.joined.values().filter(|r| r.timeline.limited).count();
-    if limited > 0 {
-        tracing::info!(
-            "Push wake: {limited} of {} joined rooms returned a limited timeline",
-            response.rooms.joined.len()
-        );
-    }
-
-    let token_after = crate::matrix::client::stored_sync_token(client).await;
-    if token_before == token_after {
-        tracing::warn!(
-            "Push wake did not advance the stored sync token ({}) — the next wake \
-             will ask the homeserver for the same window again",
-            describe_token(&token_after)
-        );
-    } else {
-        tracing::info!("Push wake advanced the sync token to {}", describe_token(&token_after));
-    }
+    sync_once_for_wake(client, &catch_up_floor).await?;
 
     if let Some((oldest, newest)) = span.lock().ok().and_then(|s| *s) {
         let now = std::time::SystemTime::now()
@@ -1386,23 +1339,46 @@ async fn wake_sync(
     Ok(())
 }
 
-/// A short, stable fingerprint of a sync token for logs.
+/// A push wake's one sync, by the protocol the warm loop last synced with —
+/// the one whose stored position is current (see `matrix::sync`).
 ///
-/// Hashed rather than truncated: a Synapse token's trailing characters are its
-/// least variable part, so a suffix makes two genuinely different tokens look
-/// identical — which is exactly the question this is asked to answer.
-fn describe_token(token: &Option<String>) -> String {
-    match token {
-        None => "<none>".to_owned(),
-        Some(token) => {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for byte in token.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// A Sliding Sync connection the server has forgotten gets one retry on a new
+/// connection. That connection re-sends each room's latest events, and those
+/// from before this session last synced were delivered then: they are marked
+/// catch-up through `catch_up_floor`, or a cold process — whose dedup ring is
+/// empty — would notify every unread one again. The same holds when the
+/// connection was found forgotten earlier and nothing has synced since: the
+/// SDK has already dropped its position, so this wake's connection is new too.
+async fn sync_once_for_wake(
+    client: &matrix_sdk::Client,
+    catch_up_floor: &std::sync::atomic::AtomicU64,
+) -> Result<(), String> {
+    use crate::matrix::sync::{Purpose, SyncFailure, SyncSession};
+
+    let protocol = crate::matrix::sync::recorded_protocol(client).await;
+    if let Some(at) = crate::matrix::sync::unfinished_restart(client).await {
+        tracing::info!("Push wake: starting over from a connection found expired earlier");
+        catch_up_floor.fetch_max(at, Ordering::AcqRel);
+    }
+    for attempt in 0..2 {
+        let mut session = SyncSession::open(client, &protocol, Purpose::Wake).await?;
+        match session.next(app_handle()).await {
+            Ok(rooms) => {
+                tracing::info!("Push wake ({} sync) updated {rooms} room(s)", protocol.name());
+                return Ok(());
             }
-            format!("#{hash:012x}")
+            Err(SyncFailure::Reset) if attempt == 0 => {
+                tracing::info!("Push wake: the sync connection expired; opening a new one");
+                // Also raises the app's own floor: its handlers see this sync
+                // too, on the app's client.
+                if let Some(at) = crate::matrix::sync::starting_over(client).await {
+                    catch_up_floor.fetch_max(at, Ordering::AcqRel);
+                }
+            }
+            Err(e) => return Err(format!("Push sync failed: {e}")),
         }
     }
+    Err("Push sync failed: the sync connection kept expiring".to_owned())
 }
 
 /// Register the same event handlers the warm path uses, differing only in where
@@ -1515,10 +1491,11 @@ async fn collect(
         body: event.body.clone(),
         is_edit: event.is_edit,
         is_own,
-        // No window exists on this path, and nothing here is catch-up replay:
-        // the stored sync token means these events have never been seen.
+        // No window exists on this path. Nothing is catch-up replay unless the
+        // sync started over: the stored position means these events have
+        // never been delivered.
         window_focused: false,
-        pre_startup: false,
+        pre_startup: event.timestamp < collector.catch_up_floor.load(Ordering::Acquire),
         push: crate::notify::PushEval::from_actions(push_actions),
     };
 
@@ -1917,9 +1894,7 @@ mod tests {
         );
     }
 
-    /// Held by every test that bumps or counts `WARM_SYNC_COMPLETIONS`, so one
-    /// test's completions can't satisfy another's wait.
-    static COMPLETION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use super::COMPLETION_TESTS;
 
     /// Let spawned waiters run, then report whether `task` has finished.
     async fn settled<T>(task: &tokio::task::JoinHandle<T>) -> bool {
@@ -2387,5 +2362,120 @@ mod tests {
         };
         let content = raw.get_field::<serde_json::Value>("content").unwrap().unwrap();
         assert_eq!(content, serde_json::json!({}), "the stored child is the removal, not the old live event");
+    }
+
+    /// A wake whose Sliding Sync connection the server forgot retries on a new
+    /// one, which re-sends recent history. What it re-sends from before the
+    /// session last synced was delivered then; only what came after is news.
+    /// A Sliding Sync session whose stored position is a minute old, and the
+    /// response a new connection gets: one message from before that sync and
+    /// one from after: `$before-{tag}` and `$after-{tag}`, unique to the test,
+    /// since the notification dedup ring is process-wide.
+    async fn a_session_due_a_replay(tag: &str) -> (crate::matrix::test_support::TestHomeserver, serde_json::Value) {
+        use crate::matrix::sync::{record_protocol, Protocol, LAST_SYNCED_KEY};
+        use crate::matrix::test_support::{own_join, state_event, TestHomeserver};
+        use serde_json::json;
+
+        let hs = TestHomeserver::new().await;
+        record_protocol(&hs.client, &Protocol::Sliding(matrix_sdk::sliding_sync::Version::Unstable)).await;
+        let last_synced = now_ms() - 60_000;
+        hs.client
+            .state_store()
+            .set_custom_value(LAST_SYNCED_KEY, last_synced.to_string().into_bytes())
+            .await
+            .unwrap();
+
+        let them = "@them:example.org";
+        let message = |id: &str, ts: u64| {
+            json!({
+                "type": "m.room.message", "event_id": id, "sender": them, "origin_server_ts": ts,
+                "content": { "msgtype": "m.text", "body": id },
+            })
+        };
+        let room = "!wake-reset:example.org";
+        let their_join = state_event("m.room.member", them, them, json!({ "membership": "join" }));
+        let replay = json!({
+            "pos": "wake-reset-2",
+            "lists": { crate::matrix::sync::sliding::LIST_NAME: { "count": 1 } },
+            "rooms": { room: {
+                "initial": true,
+                "required_state": [own_join(), their_join],
+                "timeline": [
+                    message(&format!("$before-{tag}"), last_synced - 1_000),
+                    message(&format!("$after-{tag}"), last_synced + 1_000),
+                ],
+                "joined_count": 2,
+                "invited_count": 0,
+            }},
+        });
+        (hs, replay)
+    }
+
+    async fn notified_by_a_wake(hs: &crate::matrix::test_support::TestHomeserver) -> Vec<String> {
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        wake_sync(&hs.client, crate::notifications::NotificationConfig::default(), out.clone()).await.unwrap();
+        let notified = out.lock().unwrap().iter().map(|spec| spec.event_id.clone()).collect();
+        notified
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_starts_over_notifies_only_what_arrived_since_the_last_sync() {
+        use crate::matrix::test_support::SLIDING_SYNC_PATH;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (hs, replay) = a_session_due_a_replay("reset").await;
+        Mock::given(method("POST"))
+            .and(path(SLIDING_SYNC_PATH))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "errcode": "M_UNKNOWN_POS", "error": "Unknown position" }),
+            ))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&hs.server)
+            .await;
+        let _ss = hs.mount_sliding_sync(replay).await;
+
+        let notified = notified_by_a_wake(&hs).await;
+
+        assert_eq!(hs.sliding_sync_requests().await.len(), 2, "one retry on a new connection");
+        assert_eq!(notified, ["$after-reset"]);
+    }
+
+    /// The warm loop found the connection forgotten and the app was suspended
+    /// before it could open a new one: this wake's connection is the new one,
+    /// with no error to say so.
+    #[tokio::test]
+    async fn a_wake_after_an_unfinished_start_over_notifies_only_what_arrived_since() {
+        let (hs, replay) = a_session_due_a_replay("unfinished").await;
+        crate::matrix::sync::starting_over(&hs.client).await;
+        let _ss = hs.mount_sliding_sync(replay).await;
+
+        let notified = notified_by_a_wake(&hs).await;
+
+        assert_eq!(notified, ["$after-unfinished"]);
+        assert_eq!(crate::matrix::sync::unfinished_restart(&hs.client).await, None, "the start-over is done");
+    }
+
+    /// A session whose warm loop syncs with Sliding Sync must be woken on the
+    /// same connection: a classic `/sync` from the long-stale classic token
+    /// would replay everything since the switch.
+    #[tokio::test]
+    async fn a_push_wake_syncs_with_the_protocol_the_session_recorded() {
+        use crate::matrix::sync::{record_protocol, Protocol};
+        use crate::matrix::test_support::{own_join, sliding_rooms, TestHomeserver};
+
+        let hs = TestHomeserver::new().await;
+        record_protocol(&hs.client, &Protocol::Sliding(matrix_sdk::sliding_sync::Version::Unstable)).await;
+        let room = "!wake-sliding:example.org";
+        let _ss = hs.mount_sliding_sync(sliding_rooms("wake-ss-1", &[(room, vec![own_join()])], vec![])).await;
+
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        wake_sync(&hs.client, crate::notifications::NotificationConfig::default(), out).await.unwrap();
+
+        assert_eq!(hs.sliding_sync_requests().await.len(), 1);
+        assert_eq!(hs.requests_to("/v3/sync").await, 0, "no classic sync");
+        assert!(hs.client.get_room(&matrix_sdk::ruma::RoomId::parse(room).unwrap()).is_some());
     }
 }

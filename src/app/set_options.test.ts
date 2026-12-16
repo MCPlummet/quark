@@ -60,6 +60,15 @@ describe("applySetOptions", () => {
     expect(unchanged.general.send_key_behavior).toBe(cfg.general.send_key_behavior);
   });
 
+  it("applies sync_mode only for valid modes", () => {
+    const out = applySetOptions(baseConfig(), [{ name: "sync_mode", value: "classic" }]);
+    expect(out.sync.mode).toBe("classic");
+
+    const cfg = baseConfig();
+    const unchanged = applySetOptions(cfg, [{ name: "sync_mode", value: "sideways" }]);
+    expect(unchanged.sync.mode).toBe(cfg.sync.mode);
+  });
+
   it("ignores a value of the wrong type (leaves the field untouched)", () => {
     const cfg = baseConfig();
     const out = applySetOptions(cfg, [

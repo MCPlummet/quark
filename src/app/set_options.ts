@@ -32,6 +32,7 @@ export function applySetOptions(cfg: AppConfig, sets: SetOption[]): AppConfig {
       case "send_key_behavior": if (value === "auto" || value === "enter" || value === "newline") updated.general.send_key_behavior = value; break;
       // sync
       case "timeline_limit":  if (typeof value === "number")  updated.sync.timeline_limit = value; break;
+      case "sync_mode":       if (value === "auto" || value === "sliding" || value === "classic") updated.sync.mode = value; break;
       // media
       case "auto_load_images":  if (typeof value === "boolean") updated.media.auto_load_images = value; break;
       case "inline_video":      if (typeof value === "boolean") updated.media.inline_video = value; break;
