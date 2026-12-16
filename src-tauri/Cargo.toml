@@ -55,6 +55,11 @@ ammonia = "4"
 # an initial sync's traffic that is otherwise invisible. Cargo unifies this with
 # the copy matrix-sdk already depends on.
 matrix-sdk-base = "0.20"
+# The upload progress observable matrix-sdk's request builders take, which it
+# does not re-export. Needed to hand one progress channel to whichever upload
+# path runs (matrix/media.rs `upload_bytes`, #191). Same version as matrix-sdk's
+# own, so Cargo unifies them.
+eyeball = { version = "0.8.8", default-features = false }
 # Direct JNI, for the push path only (push_jni.rs). Everything else reaches
 # Kotlin through Tauri's mobile-plugin bridge, but a push wakes a process with
 # no Tauri in it, so `PushSyncService` calls Rust itself over a hand-written

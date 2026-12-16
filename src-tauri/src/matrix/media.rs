@@ -1,11 +1,17 @@
 use matrix_sdk::{
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
-    ruma::{events::room::MediaSource, MxcUri, UInt},
-    Client, Room,
+    ruma::{
+        api::client::media::create_content,
+        events::room::{EncryptedFile, MediaSource},
+        MxcUri, UInt,
+    },
+    Client, Room, TransmissionProgress,
 };
+use eyeball::SharedObservable;
+use matrix_sdk_base::crypto::AttachmentEncryptor;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::media_cache::MediaCache;
 
@@ -154,12 +160,96 @@ fn client_api_upload_error(
 
 /// Map an upload failure. Plain, encrypted and avatar uploads all report
 /// `matrix_sdk::Error` as of matrix-sdk 0.20.
+///
+/// Since 0.20 the SDK also refuses a file over the homeserver's advertised
+/// `m.upload.size` itself, before any request (`MediaTooLargeToUpload`). That
+/// is the same situation as the server's 413, so it gets the same message
+/// (#191).
 pub(crate) fn map_upload_sdk_error(
     context: &str,
     e: &matrix_sdk::Error,
     size_bytes: usize,
 ) -> String {
+    if matches!(
+        e,
+        matrix_sdk::Error::Media(matrix_sdk::media::MediaError::MediaTooLargeToUpload { .. })
+    ) {
+        return upload_error_message(context, None, true, size_bytes, &e.to_string());
+    }
     client_api_upload_error(context, e.as_client_api_error(), size_bytes, e)
+}
+
+/// Upload `data` to the media repository, unencrypted, reporting progress on
+/// `progress`. Every upload in the app goes through here — plain, encrypted
+/// (as ciphertext, from `upload_encrypted_bytes`), avatars and pack images.
+///
+/// matrix-sdk 0.20's `Media::upload` first asks the homeserver for its
+/// `m.upload.size` and fails the upload outright when it cannot learn it: the
+/// key is optional in the spec and some servers (or proxies) leave it out, and
+/// a failed `/media/config` or `/versions` request fails it the same way
+/// (#191). The SDK offers no way to skip that check or to seed the limit, so
+/// ask first with the SDK's own (caching) lookup: when the limit is known, the
+/// SDK's upload runs its pre-flight check as intended; when it is not, send the
+/// upload request directly and let the server's own 413 decide.
+///
+/// Progress streams only when `progress` already has a subscriber before this
+/// is awaited — see `upload_media_with_progress`.
+pub(crate) async fn upload_bytes(
+    client: &Client,
+    mime: &mime::Mime,
+    data: Vec<u8>,
+    progress: SharedObservable<TransmissionProgress>,
+) -> Result<create_content::v3::Response, matrix_sdk::Error> {
+    match client.load_or_fetch_max_upload_size().await {
+        Ok(_) => {
+            client
+                .media()
+                .upload(mime, data, None)
+                .with_send_progress_observable(progress)
+                .await
+        }
+        Err(e) => {
+            warn!("Upload size limit unknown ({e}); uploading without the pre-flight size check");
+            let config = client.request_config().timeout(upload_timeout(data.len()));
+            let mut request = create_content::v3::Request::new(data);
+            request.content_type = Some(mime.essence_str().to_owned());
+            Ok(client
+                .send(request)
+                .with_request_config(config)
+                .with_send_progress_observable(progress)
+                .await?)
+        }
+    }
+}
+
+/// The request timeout for an upload of `len` bytes, as matrix-sdk's
+/// `Media::upload` picks it (its `reasonable_upload_timeout` is crate-private):
+/// a conservative 1 Mbps, but never under five minutes.
+fn upload_timeout(len: usize) -> std::time::Duration {
+    const UPLOAD_SPEED_BYTES_PER_SEC: u64 = 125_000;
+    const MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    std::time::Duration::from_secs(len as u64 / UPLOAD_SPEED_BYTES_PER_SEC).max(MIN_TIMEOUT)
+}
+
+/// Encrypt `data` as an attachment and upload the ciphertext through
+/// `upload_bytes`, returning the `EncryptedFile` (URL plus key material) an
+/// event references it by. What `Client::upload_encrypted_file` does, except
+/// that the upload itself survives a homeserver that does not advertise its
+/// size limit (#191).
+async fn upload_encrypted_bytes(
+    client: &Client,
+    data: Vec<u8>,
+    progress: SharedObservable<TransmissionProgress>,
+) -> Result<EncryptedFile, matrix_sdk::Error> {
+    use std::io::Read;
+    let mut cursor = std::io::Cursor::new(data);
+    let mut encryptor = AttachmentEncryptor::new(&mut cursor);
+    let mut ciphertext = Vec::new();
+    encryptor.read_to_end(&mut ciphertext)?;
+    let response =
+        upload_bytes(client, &mime::APPLICATION_OCTET_STREAM, ciphertext, progress).await?;
+    let keys = encryptor.finish();
+    Ok(EncryptedFile::new(response.content_uri, keys.encryption_info, keys.hashes))
 }
 
 /// Upload a file to the homeserver and return the source to reference it by.
@@ -180,9 +270,7 @@ pub async fn upload_media(
 
     if room_needs_encryption(room).await {
         let size = data.len();
-        let mut cursor = std::io::Cursor::new(data);
-        let file = client
-            .upload_encrypted_file(&mut cursor)
+        let file = upload_encrypted_bytes(client, data, SharedObservable::default())
             .await
             .map_err(|e| map_upload_sdk_error("Failed to upload encrypted media", &e, size))?;
         info!(url = %file.url, "Media uploaded (encrypted)");
@@ -207,9 +295,7 @@ async fn upload_plain(
     data: Vec<u8>,
 ) -> Result<matrix_sdk::ruma::OwnedMxcUri, String> {
     let size = data.len();
-    let response = client
-        .media()
-        .upload(mime, data, None)
+    let response = upload_bytes(client, mime, data, SharedObservable::default())
         .await
         .map_err(|e| map_upload_sdk_error("Failed to upload media", &e, size))?;
     Ok(response.content_uri)
@@ -426,18 +512,17 @@ where
         .parse()
         .map_err(|e| format!("Invalid MIME type: {e}"))?;
 
-    // Both upload builders expose the same `subscribe_to_send_progress`, so the
-    // encrypted leg reports real bytes exactly as the plain one does — the
-    // progress row (#63) does not care which path ran. What it measures on the
-    // encrypted leg is the ciphertext, which is what actually goes over the wire.
+    // Both legs end in `upload_bytes`, which hands the observable to whichever
+    // request it sends, so the encrypted leg reports real bytes exactly as the
+    // plain one does — the progress row (#63) does not care which path ran. What
+    // it measures on the encrypted leg is the ciphertext, which is what actually
+    // goes over the wire.
     let size = data.len();
     if room_needs_encryption(room).await {
-        let mut cursor = std::io::Cursor::new(data);
-        let request = client.upload_encrypted_file(&mut cursor);
-        let progress = request.subscribe_to_send_progress();
-        let pump = spawn_progress_pump(progress, on_progress);
+        let observable = SharedObservable::<TransmissionProgress>::new(Default::default());
+        let pump = spawn_progress_pump(observable.subscribe(), on_progress);
 
-        let result = request.await;
+        let result = upload_encrypted_bytes(client, data, observable).await;
         pump.abort();
 
         let file = result
@@ -446,11 +531,10 @@ where
         return Ok(MediaSource::Encrypted(Box::new(file)));
     }
 
-    let request = client.media().upload(&mime, data, None);
-    let progress = request.subscribe_to_send_progress();
-    let pump = spawn_progress_pump(progress, on_progress);
+    let observable = SharedObservable::<TransmissionProgress>::new(Default::default());
+    let pump = spawn_progress_pump(observable.subscribe(), on_progress);
 
-    let response = request.await;
+    let response = upload_bytes(client, &mime, data, observable).await;
     pump.abort();
 
     let response =
@@ -467,9 +551,9 @@ where
 /// on a side task that the caller aborts once the upload resolves.
 fn spawn_progress_pump<S, F>(mut progress: S, on_progress: F) -> tokio::task::JoinHandle<()>
 where
-    // Generic over the stream rather than naming eyeball's `Subscriber`: it
-    // reaches us only through matrix-sdk, and both upload builders hand back a
-    // different concrete type.
+    // Generic over the stream rather than naming eyeball's `Subscriber`, so a
+    // test can feed it any stream; callers pass `SharedObservable::subscribe()`
+    // on the observable they hand to `upload_bytes`.
     S: futures_util::Stream<Item = matrix_sdk::TransmissionProgress> + Unpin + Send + 'static,
     F: Fn(u64, u64) + Send + 'static,
 {
@@ -571,6 +655,180 @@ mod tests {
         let msg = map_upload_sdk_error("Failed to upload encrypted media", &e, 59_000_000);
         assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
     }
+    // ── uploads on matrix-sdk 0.20's size pre-check (#191) ───────────────────
+
+    #[test]
+    fn sdk_too_large_to_upload_gets_the_size_limit_message() {
+        use matrix_sdk::media::MediaError;
+        use matrix_sdk::ruma::uint;
+        let e = matrix_sdk::Error::Media(MediaError::MediaTooLargeToUpload {
+            max: uint!(1_000_000),
+            current: uint!(59_000_000),
+        });
+        let msg = map_upload_sdk_error("Failed to upload media", &e, 59_000_000);
+        assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
+        assert!(msg.contains("56.3 MB"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_size_limit_alone_is_not_reported_as_too_large() {
+        use matrix_sdk::media::MediaError;
+        let e = matrix_sdk::Error::Media(MediaError::FetchMaxUploadSizeFailed("nope".into()));
+        let msg = map_upload_sdk_error("Failed to upload media", &e, 10);
+        assert!(msg.starts_with("Failed to upload media: "), "{msg}");
+    }
+
+    mod homeserver {
+        use super::super::*;
+        use crate::matrix::test_support::TestHomeserver;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        const UPLOAD: &str = "/_matrix/media/v3/upload";
+
+        /// `/media/config` answering `body` (the test server advertises v1.1,
+        /// so the SDK asks the unauthenticated v3 endpoint).
+        async fn mount_media_config(hs: &TestHomeserver, body: serde_json::Value) {
+            Mock::given(method("GET"))
+                .and(path("/_matrix/media/v3/config"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&hs.server)
+                .await;
+        }
+
+        async fn mount_upload(hs: &TestHomeserver, response: ResponseTemplate) {
+            Mock::given(method("POST"))
+                .and(path(UPLOAD))
+                .respond_with(response)
+                .mount(&hs.server)
+                .await;
+        }
+
+        fn uploaded() -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(json!({ "content_uri": "mxc://example.org/up" }))
+        }
+
+        #[tokio::test]
+        async fn uploads_when_the_server_does_not_advertise_m_upload_size() {
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({})).await;
+            mount_upload(&hs, uploaded()).await;
+
+            let response = upload_bytes(&hs.client, &mime::IMAGE_PNG, vec![0; 64], Default::default())
+                .await
+                .expect("upload without m.upload.size");
+            assert_eq!(response.content_uri.as_str(), "mxc://example.org/up");
+            assert_eq!(hs.requests_to(UPLOAD).await, 1);
+        }
+
+        #[tokio::test]
+        async fn uploads_when_media_config_itself_fails() {
+            let hs = TestHomeserver::new().await;
+            // `/media/config` left unmounted: it answers 404.
+            mount_upload(&hs, uploaded()).await;
+
+            upload_bytes(&hs.client, &mime::IMAGE_PNG, vec![0; 64], Default::default())
+                .await
+                .expect("upload despite a failed /media/config");
+            assert_eq!(hs.requests_to(UPLOAD).await, 1);
+        }
+
+        #[tokio::test]
+        async fn encrypted_upload_works_without_m_upload_size() {
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({})).await;
+            mount_upload(&hs, uploaded()).await;
+
+            let plaintext = b"attack at dawn".to_vec();
+            let file = upload_encrypted_bytes(&hs.client, plaintext.clone(), Default::default())
+                .await
+                .expect("encrypted upload without m.upload.size");
+            assert_eq!(file.url.as_str(), "mxc://example.org/up");
+
+            // What went over the wire is ciphertext, typed as opaque bytes.
+            let requests = hs.server.received_requests().await.unwrap_or_default();
+            let upload = requests.iter().find(|r| r.url.path() == UPLOAD).expect("upload request");
+            assert_ne!(upload.body, plaintext);
+            assert_eq!(upload.body.len(), plaintext.len());
+            assert_eq!(
+                upload.headers.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream"),
+            );
+        }
+
+        /// The ciphertext that went over the wire decrypts, with the keys in
+        /// the returned `EncryptedFile`, back to the plaintext, and its SHA-256
+        /// is the hash the file advertises.
+        #[tokio::test]
+        async fn encrypted_upload_round_trips_with_the_returned_keys() {
+            use matrix_sdk::ruma::events::room::{EncryptedFileHash, EncryptedFileHashAlgorithm};
+            use matrix_sdk_base::crypto::{AttachmentDecryptor, MediaEncryptionInfo};
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({})).await;
+            mount_upload(&hs, uploaded()).await;
+
+            let plaintext: Vec<u8> = (0..4096u32).map(|n| (n % 251) as u8).collect();
+            let file = upload_encrypted_bytes(&hs.client, plaintext.clone(), Default::default())
+                .await
+                .expect("encrypted upload");
+            let requests = hs.server.received_requests().await.unwrap_or_default();
+            let body = requests.iter().find(|r| r.url.path() == UPLOAD).expect("upload request").body.clone();
+
+            let Some(EncryptedFileHash::Sha256(advertised)) = file.hashes.get(&EncryptedFileHashAlgorithm::Sha256)
+            else {
+                panic!("no sha256 hash on the EncryptedFile");
+            };
+            let digest: [u8; 32] = Sha256::digest(&body).into();
+            assert_eq!(advertised.as_bytes(), &digest[..]);
+
+            let mut cursor = std::io::Cursor::new(body);
+            let mut decryptor = AttachmentDecryptor::new(&mut cursor, MediaEncryptionInfo::from(file))
+                .expect("decryptor");
+            let mut decrypted = Vec::new();
+            decryptor.read_to_end(&mut decrypted).expect("decrypt (verifies the hash too)");
+            assert_eq!(decrypted, plaintext);
+        }
+
+        /// Without the SDK's pre-check, the server's own 413 still reaches the
+        /// user as the friendly message.
+        #[tokio::test]
+        async fn server_413_decides_when_the_limit_is_unknown() {
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({})).await;
+            mount_upload(
+                &hs,
+                ResponseTemplate::new(413).set_body_json(json!({ "errcode": "M_TOO_LARGE", "error": "big" })),
+            )
+            .await;
+
+            let e = upload_bytes(&hs.client, &mime::IMAGE_PNG, vec![0; 64], Default::default())
+                .await
+                .expect_err("server refuses the upload");
+            let msg = map_upload_sdk_error("Failed to upload media", &e, 64);
+            assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
+        }
+
+        /// An advertised limit keeps the SDK's pre-check: the file is refused
+        /// locally, before any upload request, with the friendly message.
+        #[tokio::test]
+        async fn advertised_limit_still_refuses_locally() {
+            let hs = TestHomeserver::new().await;
+            mount_media_config(&hs, json!({ "m.upload.size": 16 })).await;
+            mount_upload(&hs, uploaded()).await;
+
+            let e = upload_bytes(&hs.client, &mime::IMAGE_PNG, vec![0; 64], Default::default())
+                .await
+                .expect_err("over the advertised limit");
+            let msg = map_upload_sdk_error("Failed to upload media", &e, 64);
+            assert!(msg.contains("too large for your homeserver's upload limit"), "{msg}");
+            assert_eq!(hs.requests_to(UPLOAD).await, 0);
+        }
+    }
+
     use super::encrypt_for_room_state;
 
     /// The fail-safe direction is the whole point, so it is pinned rather than

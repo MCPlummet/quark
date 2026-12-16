@@ -772,9 +772,7 @@ pub async fn upload_pack_media(client: &Client, data_base64: &str, mimetype: &st
         return Err(format!("{mimetype} is not an image"));
     }
     let size = bytes.len();
-    let response = client
-        .media()
-        .upload(&mime, bytes, None)
+    let response = crate::matrix::media::upload_bytes(client, &mime, bytes, Default::default())
         .await
         .map_err(|e| crate::matrix::media::map_upload_sdk_error("Failed to upload the image", &e, size))?;
     Ok(response.content_uri.to_string())

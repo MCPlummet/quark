@@ -760,14 +760,27 @@ export async function resolveUserStatus(userId: string): Promise<string | null> 
 // ── Shared media/avatar/emoji download helpers ─────────────────────────────────
 
 /**
- * Scan all events for reactions whose key is an mxc:// custom emoji URL,
- * download each (using the shared media cache), and update the reaction chips
- * in the timeline once the image arrives.
+ * Redraw `eventId`'s reaction chips from the *current* timeline state, in the
+ * timeline and the thread panel. Used once a custom emoji's image arrives:
+ * reading state now rather than a snapshot from when the download started
+ * keeps reactions that arrived meanwhile (#197). A no-op once the event has
+ * left the timeline (another room opened).
  */
-export async function _downloadReactionEmoji(
-  events: TimelineEvent[],
-  timeline: import("../../ui/Timeline.js").Timeline
-): Promise<void> {
+export function _refreshReactionChips(eventId: string): void {
+  const event = AppState.get("currentTimeline").find((e) => e.event_id === eventId);
+  if (!event) return;
+  const groups = _toReactionChips(event.reactions ?? []);
+  const { timeline, threadView } = getComponents();
+  timeline.updateMessageReactions(eventId, groups);
+  threadView?.updateMessageReactions(eventId, groups);
+}
+
+/**
+ * Scan all events for reactions whose key is an mxc:// custom emoji URL,
+ * download each (using the shared media cache), and redraw the chips of every
+ * message carrying it once the image arrives.
+ */
+export async function _downloadReactionEmoji(events: TimelineEvent[]): Promise<void> {
   // Gather unique mxc:// keys across all events
   const mxcKeys = new Set<string>();
   for (const e of events) {
@@ -781,11 +794,8 @@ export async function _downloadReactionEmoji(
   for (const mxc of mxcKeys) {
     void resolveEmojiThumbnail(mxc).then((dataUrl) => {
       if (!dataUrl) return; // non-critical
-      // Update every message that has a reaction with this mxc key
       for (const e of events) {
-        const reactions = e.reactions ?? [];
-        if (!reactions.some((r) => r.key === mxc)) continue;
-        timeline.updateMessageReactions(e.event_id, _toReactionChips(reactions));
+        if ((e.reactions ?? []).some((r) => r.key === mxc)) _refreshReactionChips(e.event_id);
       }
     });
   }

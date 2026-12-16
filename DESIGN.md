@@ -1871,7 +1871,7 @@ Shows the running app version, a "Quark on GitHub" link (opens like any other li
 - [x] Per-room display name (`:myroomnick`)
 - [x] Reordering rooms within a space (`m.space.child` `order`, minimal writes)
 - [x] Room directory & federated room search
-- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else the matrix-sdk event cache, offline — since 0.20 only the cache's in-memory chunk, i.e. the room's most recent events, #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
+- [x] In-room message search — header search box (`:search`) with four tiers: loaded window (instant) · local cache (the search index, else every event the matrix-sdk event cache has stored on disk for the room, read straight from the store chunk by chunk, newest first, up to 50 000 events, returning the newest 1 000 matches; that walk also seeds the index, after which the index alone answers for the room until it is cleared or the app restarts — unless the room still holds events that could not be decrypted yet, which the SDK may decrypt in its store later without the index seeing them: then the room is not marked seeded, an undecryptable event arriving over sync unmarks it, and the next zero-hit search walks the cache again; offline; the cache stats in the debug viewer and Settings count every stored chunk too — the per-room stats by the same walk, the all-rooms totals from chunk metadata — #189) · back-to-date · entire history. Server tiers stream results one page at a time (bounded memory) and are cancelable.
 - [x] Spaces: hierarchy display, space-scoped room lists, restricted joins
 - [x] Room-list tabs: built-in and custom, filtered, grouped and sorted; synced as account data
 - [x] Room tags (`m.tag`): favourite, low priority, user tags
@@ -2471,9 +2471,14 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
   own against `m.upload.size`, but since matrix-sdk 0.20 the SDK makes one before
   every upload (`Client::load_or_fetch_max_upload_size`: one `/media/config`
   request, then cached): a file over the advertised limit fails locally with the
-  SDK's `MediaTooLargeToUpload` before any bytes are sent, and so does every
-  upload to a server whose media config omits `m.upload.size`
-  (`FetchMaxUploadSizeFailed`).
+  SDK's `MediaTooLargeToUpload` before any bytes are sent, which gets the same
+  message as a 413. `m.upload.size` is optional, and the SDK fails the whole
+  upload when it cannot learn it (`FetchMaxUploadSizeFailed`: key omitted, or
+  `/media/config` / `/versions` failed), so every upload — plain, encrypted
+  (Quark encrypts the attachment itself and uploads the ciphertext), avatars and
+  pack images — goes through `upload_bytes`, which asks for the limit first and,
+  when it is unknown, sends the upload request directly and lets the server's
+  own 413 decide (#191).
 - **Attachment progress.** Attaching is several phases the user cannot see —
   reading the picked file's bytes, handing them across IPC, then the upload
   itself — and on Android a multi-megabyte pick spends long enough in the first

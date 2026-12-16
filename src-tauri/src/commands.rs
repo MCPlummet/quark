@@ -3472,11 +3472,11 @@ pub struct EventCacheDiagnostics {
     total_cached_events: usize,
 }
 
-/// Build an [`EventCacheDiagnostics`] snapshot. Iterates joined rooms and reads
-/// each room's cached event count via the same `room_event_cache` + `subscribe()`
-/// pattern message search uses; per-room errors are skipped (best-effort) so one
-/// bad room can't fail the whole snapshot. Note this subscribes each room's
-/// cache into memory, which is acceptable for an on-demand debug command.
+/// Build an [`EventCacheDiagnostics`] snapshot. Iterates joined rooms and counts
+/// each room's stored events across every chunk on disk (`count_stored_events`,
+/// chunk metadata only), not the event cache's in-memory view, which since
+/// matrix-sdk 0.20 holds only the last chunk (#189). Per-room errors are
+/// skipped (best-effort) so one bad room can't fail the whole snapshot.
 #[tauri::command]
 pub async fn get_event_cache_diagnostics(
     state: State<'_, MatrixState>,
@@ -3491,15 +3491,12 @@ pub async fn get_event_cache_diagnostics(
     let mut total_cached_events = 0usize;
 
     for room in rooms {
-        let Ok((room_cache, _drop_handles)) = crate::matrix::timeline::room_event_cache(&room).await else {
+        let Ok(n) = crate::matrix::timeline::count_stored_events(&client, room.room_id()).await else {
             continue;
         };
-        let Ok((events, _updates)) = room_cache.subscribe().await else {
-            continue;
-        };
-        if !events.is_empty() {
+        if n > 0 {
             rooms_with_cached_events += 1;
-            total_cached_events += events.len();
+            total_cached_events += n;
         }
     }
 

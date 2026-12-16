@@ -12,7 +12,24 @@ import {
   getComponents,
   _seenReactionEventIds,
   _toReactionChips,
+  _emojiImageCache,
+  _refreshReactionChips,
+  resolveEmojiThumbnail,
 } from "./context.js";
+
+/**
+ * A reaction keyed by a custom emoji (an mxc:// URI) whose image is not yet
+ * downloaded renders as the bare key. Fetch it, then redraw the chips of
+ * `eventId` so the image replaces the URI (#197). The room-load path does this
+ * for every loaded reaction (`_downloadReactionEmoji`); live reactions arrive
+ * one at a time and need it too.
+ */
+function _ensureReactionImage(eventId: string, key: string): void {
+  if (!key.startsWith("mxc://") || _emojiImageCache.has(key)) return;
+  void resolveEmojiThumbnail(key).then((dataUrl) => {
+    if (dataUrl) _refreshReactionChips(eventId);
+  });
+}
 
 /**
  * Send a reaction to an event. Optimistically updates the reaction bar so the
@@ -60,6 +77,7 @@ export async function sendReaction(eventId: string, key: string): Promise<void> 
     timeline.updateMessageReactions(eventId, groups);
     // …and in the thread panel, if the message is one of its rows.
     getComponents().threadView?.updateMessageReactions(eventId, groups);
+    _ensureReactionImage(eventId, key);
   }
 
   try {
@@ -106,6 +124,7 @@ export function applyIncomingReaction(
   const groups = _toReactionChips(updated);
   timeline.updateMessageReactions(targetEventId, groups);
   getComponents().threadView?.updateMessageReactions(targetEventId, groups);
+  _ensureReactionImage(targetEventId, key);
 }
 
 /**

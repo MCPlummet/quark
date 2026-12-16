@@ -533,6 +533,16 @@ pub fn setup_sync_event_handlers(client: &Client, app_handle: &tauri::AppHandle)
                         ts,
                     });
                 }
+                // If its keys arrive later, the SDK decrypts it in the event
+                // cache without this handler or the message one seeing it, so
+                // the search index never gets it: let tier-2 search walk the
+                // room's stored cache again rather than trust the index (#189).
+                if let Some(idx) = app
+                    .try_state::<crate::search_index::SearchIndexState>()
+                    .and_then(|s| s.get())
+                {
+                    idx.forget_seeded_from_cache(&room_id);
+                }
             }
         },
     );
