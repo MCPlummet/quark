@@ -2,7 +2,7 @@
 // repair that finds such fences in a `formatted_body` and swaps blocks in.
 // message_body.ts calls both; the fence rules themselves are app/markdown.ts's.
 
-import { plainFences } from "../app/markdown.js";
+import { plainFences, SHORTCODE_ALT_RE } from "../app/markdown.js";
 import { MAX_BLOCKS_PER_BODY } from "./code_highlight.js";
 
 /**
@@ -80,8 +80,9 @@ function flatten(root: Element): FlatText | null {
         for (let i = 0; i < child.data.length; i++) push(child.data[i], { node: child, offset: i });
       } else if (child instanceof Element) {
         if (child.tagName === "BR" || child.tagName === "IMG") {
-          // Only a shortcode: any other alt is text the sender's HTML hides.
-          if (child.tagName === "IMG") mark(/^:[^:\s]+:$/.exec(child.getAttribute("alt") ?? "")?.[0] ?? "\uFFFC");
+          // Only a shortcode the formatter could have made: any other alt is
+          // text the sender's HTML hides behind an image.
+          if (child.tagName === "IMG") mark(SHORTCODE_ALT_RE.exec(child.getAttribute("alt") ?? "")?.[0] ?? "\uFFFC");
           push(child.tagName === "BR" ? "\n" : "\uFFFC", child);
           continue;
         }
@@ -117,9 +118,17 @@ function sourceOf(flat: FlatText, from: number, to: number): string {
   return source;
 }
 
-/** Whether two pieces of code differ in nothing but whitespace, which HTML doesn't keep reliably. */
+/**
+ * Whether two pieces of code differ in nothing but how much whitespace they
+ * have, which HTML doesn't keep reliably. Where there is whitespace still
+ * counts, and so does whether it breaks the line: `rm -rf ~ /x` is not
+ * `rm -rf ~/x`, and a `#` comment line followed by a command is not one long
+ * comment.
+ */
 function sameCode(a: string, b: string): boolean {
-  const bare = (s: string): string => s.replace(/[\s\0]+/g, "");
+  // NUL goes outright: the HTML parser drops it, so only the body still has it.
+  const bare = (s: string): string =>
+    s.replace(/\0/g, "").replace(/\s+/g, (run) => (/[\n\r]/.test(run) ? "\n" : " ")).trim();
   return bare(a) === bare(b);
 }
 

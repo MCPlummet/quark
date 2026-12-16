@@ -46,7 +46,11 @@ export interface MarkdownOptions {
   resolveEmoji?: (shortcode: string) => string | undefined;
 }
 
-const SHORTCODE_RE = /:([a-zA-Z0-9_+-]+):/g;
+/** What a custom-emoji shortcode's name may hold, between its colons. */
+const SHORTCODE_NAME = "[a-zA-Z0-9_+-]+";
+const SHORTCODE_RE = new RegExp(`:(${SHORTCODE_NAME}):`, "g");
+/** A whole `:shortcode:`: the alt this formatter gives a custom emoji's image. */
+export const SHORTCODE_ALT_RE = new RegExp(`^:${SHORTCODE_NAME}:$`);
 
 // Sentinel that brackets a stashed fragment (a resolved custom emoji, a code
 // span). A NUL byte never appears in user text, isn't a regex metacharacter,

