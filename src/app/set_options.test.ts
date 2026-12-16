@@ -139,3 +139,19 @@ describe("applySetOptions — updater", () => {
     expect(out.updater).toEqual({ channel: "beta", auto_check: false });
   });
 });
+
+describe("applySetOptions — links", () => {
+  // The backend reads it from quarkrc itself and ignores one from the webview.
+  it("leaves the browser command to the backend, without calling it unknown", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const out = applySetOptions(DEFAULT_APP_CONFIG, [{ name: "browser", value: "firefox" }]);
+    expect(out.links.browser).toBe("");
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("keeps the browser through an unrelated set", () => {
+    const cfg = { ...structuredClone(DEFAULT_APP_CONFIG), links: { browser: "firefox" } };
+    expect(applySetOptions(cfg, [{ name: "vim_mode", value: false }]).links.browser).toBe("firefox");
+  });
+});

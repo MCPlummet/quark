@@ -1695,7 +1695,7 @@ Right-click (desktop) or long-press (touch) opens Quark's own menu in place of t
 
 Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within the chip row, `Enter`/`Space` activates, `Esc` dismisses and returns the caret to wherever it was. Dismissing never runs anything.
 
-**The hint column is the live keymap, and it is live in the menu too.** A row's hint is the action's current binding, so a quarkrc remap shows up in the menu. An open menu holds focus and the app's global keys are suspended while it does, so the menu honours its own hints: right-click a message and press `E` and you get the editor, the same as with the menu closed. Hints are read in keymap syntax — a single character (`E`, `@`, case-sensitive), a chord (`Ctrl-x`, `Ctrl-Shift-v`, folded the way the keymap folds them, Cmd included), or a run of letters (`dd`, which waits for the whole sequence and is abandoned if you navigate instead). Actions the keymap doesn't own — the text field's clipboard keys — carry a fixed `hint` in the registry instead. A hint that names no keystroke (`↗`, the system browser) is documentation. A greyed row still claims its key, so `E` on someone else's message does nothing rather than leaking through.
+**The hint column is the live keymap, and it is live in the menu too.** A row's hint is the action's current binding, so a quarkrc remap shows up in the menu. An open menu holds focus and the app's global keys are suspended while it does, so the menu honours its own hints: right-click a message and press `E` and you get the editor, the same as with the menu closed. Hints are read in keymap syntax — a single character (`E`, `@`, case-sensitive), a chord (`Ctrl-x`, `Ctrl-Shift-v`, folded the way the keymap folds them, Cmd included), or a run of letters (`dd`, which waits for the whole sequence and is abandoned if you navigate instead). Actions the keymap doesn't own — the text field's clipboard keys — carry a fixed `hint` in the registry instead. A hint that names no keystroke (`↗`, the browser) is documentation. A greyed row still claims its key, so `E` on someone else's message does nothing rather than leaking through.
 
 **Compose menu** — right-click inside the compose box. The only place formatting appears: you are editing text you own.
 
@@ -1703,7 +1703,7 @@ Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within t
 |-------|---------|
 | `format` | B / I / U / S / ‖ / ` — one toggle per markdown marker, shown only with a selection. A toggle renders lit when its marker is already applied and strips it on the next press; the `format-*` bindings (`Ctrl-b`/`i`/`u`, `Ctrl-Shift-x`) route through the same toggle. |
 | `clipboard` | Cut, Copy (greyed without a selection), Paste. **Paste** does what `Ctrl+V` does — files a file manager copied, then a clipboard image, each staged in the attachment tray, then text. There is no "paste as plain text": the compose markdown has no backslash escapes, so escaped markers would be sent with their backslashes. |
-| `selection` | Search web for "…" (system browser, DuckDuckGo), Copy as quote (`> `-prefixed, to the clipboard). Shown only with a selection. |
+| `selection` | Search web for "…" (your browser — see `[links]` — on DuckDuckGo), Copy as quote (`> `-prefixed, to the clipboard). Shown only with a selection. |
 | `insert` | Emoji…, GIF…, Attach file…, Mention… (types `@` and opens the member autocomplete). |
 | `draft` | Undo, Redo — the draft's own history ([Compose undo](#compose-undo)), the same as `Ctrl-z` / `Ctrl-Shift-z`; each is greyed when there is nothing to step to. Discard draft — clears the text, staged attachments and a pending reply; one Undo brings the text back. While a message is being edited the row reads **Cancel edit** and does what `Esc` does: the edit is dropped and the draft it set aside comes back, history and all. |
 
@@ -1711,13 +1711,16 @@ Keys: `j`/`k` (or ↑/↓) move between rows, `h`/`l` (or ←/→) move within t
 
 | Group | Entries |
 |-------|---------|
+| `link` | Open link (↗, the browser chosen in `[links] browser`), Copy link — shown only when the right-click landed on a link, and listed first because the link is the most specific thing under the pointer |
 | `respond` | Reply, React, Reply in thread |
 | `clipboard` | Copy message text, Copy as quote, Select text (mobile only) |
 | `selection` | Search web for "…", Copy selected text — shown only when text is highlighted **inside that message** |
 | `save` | Save to Photos (mobile only), Save as file — image messages only |
 | `event` | View raw event, Edit, Delete — Edit and Delete are greyed on someone else's message |
 
-A row in the thread panel opens the same message menu without Reply in thread, Edit and Select text: it is already a thread, threads take no edits, and Select text targets the timeline's DOM. Its selection rows work as in the timeline.
+A row in the thread panel opens the same message menu without Reply in thread, Edit and Select text: it is already a thread, threads take no edits, and Select text targets the timeline's DOM. Its selection and link rows work as in the timeline.
+
+The link rows are desktop only: a long press on a link is left to the platform's own link callout, so it never opens the message sheet.
 
 The room-list, space-strip, section and overflow menus use the same shell with a header and plain separators.
 
@@ -1795,7 +1798,7 @@ Opened via `:settings` or the settings UI affordance. The dialog has eight tabs,
 
 | Tab | Contents |
 |-----|----------|
-| **General** | Theme selector, notification toggles, send-key behaviour, read-receipt toggles, typing-notice toggle, confirm-redact toggle |
+| **General** | Theme selector, notification toggles, send-key behaviour, read-receipt toggles, typing-notice toggle, confirm-redact toggle, the browser links open in (desktop) |
 | **Account** | Devices & Verification — see below |
 | **Media** | Image auto-load, max dimensions, cache-size limit |
 | **GIF** | Provider (Klipy / Giphy), API key, content rating |
@@ -1819,7 +1822,7 @@ The tab strip never scrolls horizontally; long option text is constrained within
 
 #### About tab
 
-Shows the running app version, a "Quark on GitHub" link (opens in the system browser), and the **Updates** section. The Updates section (release channel dropdown + auto-check toggle) is shown on **desktop only**; it is hidden on mobile, where in-app updates are not supported.
+Shows the running app version, a "Quark on GitHub" link (opens like any other link, see `[links]`), and the **Updates** section. The Updates section (release channel dropdown + auto-check toggle) is shown on **desktop only**; it is hidden on mobile, where in-app updates are not supported.
 
 ---
 
@@ -2239,7 +2242,8 @@ a quote; no `<br>` touches the block. Whenever a message has a
 newline would collapse to a space.
 
 Activation is a **single capture-phase guard on the document**, not a listener
-per anchor. Left click and middle click both open the URL in the system browser
+per anchor. Left click and middle click both open the URL in the browser (the
+system default, or the one set in `[links] browser`)
 and cancel the in-window navigation; middle-click `mousedown` is cancelled too,
 since the engine starts navigating (and autoscroll) before `auxclick` fires.
 Modifiers are ignored on purpose: "open in a new tab" means nothing in a
@@ -2927,6 +2931,23 @@ timeline_rooms = 30           # rooms kept in memory for instant re-open
 [updater]
 channel = "stable"            # stable | beta — which release channel to follow
 auto_check = true             # check for an update shortly after sync starts
+
+[links]
+browser = ""                  # command that opens links; "" = the system default.
+                              # The URL is appended, or replaces %u (or %U):
+                              #   browser = "firefox"
+                              #   browser = "open -a 'Google Chrome'"
+                              #   browser = "flatpak run org.mozilla.firefox %u"
+                              # Run directly, never through a shell; quotes group
+                              # words. Never put %u inside an `sh -c` string: the
+                              # URL comes from a message, and that shell would run
+                              # it. Applies to http(s) links only — mailto: and
+                              # magnet: go to the OS handler. Ignored on iOS/Android.
+                              # Also: `set browser=…` in quarkrc (single quotes
+                              # there: a double one after a space starts a comment),
+                              # and Settings → General → Link, which offers only the
+                              # browsers it finds. Quark runs this command, so the
+                              # webview can't set any other (`set_link_browser`).
 
 [user_colors]                 # see User colors
 name = true                   # color the sender's name

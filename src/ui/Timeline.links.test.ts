@@ -22,6 +22,7 @@ vi.mock("../ipc/invoke.js", async (importActual) => {
 
 import { Timeline, type MessageData } from "./Timeline.js";
 import { isMobile } from "../app/mobile.js";
+import { externalLinkAt } from "../app/links.js";
 import { invoke } from "../ipc/invoke.js";
 
 const mockIsMobile = vi.mocked(isMobile);
@@ -244,6 +245,29 @@ describe("Timeline linkification", () => {
       const a = anchors()[0];
       expect(a.classList.contains("message__link")).toBe(true);
       expect(a.getAttribute("href")).toBe("https://example.com/z");
+    });
+  });
+
+  // The menu's link rows come from what the pointer was on.
+  describe("right click reports what was clicked", () => {
+    it("hands the menu the element under the pointer, inside the link", () => {
+      const onMenu = vi.fn();
+      timeline.onContextMenu(onMenu);
+      timeline.setMessages([makeMsg({ body: "x", htmlBody: '<a href="https://example.com/a"><b>here</b></a>' })]);
+      const inner = timeline.getElement().querySelector("a b")!;
+      inner.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 3, clientY: 4 }));
+
+      expect(onMenu).toHaveBeenCalledWith({ eventId: "evt1", x: 3, y: 4, selection: "", target: inner });
+      expect(externalLinkAt(onMenu.mock.calls[0][0].target)).toBe("https://example.com/a");
+    });
+
+    it("reports no target for a menu opened from a button", () => {
+      const onMenu = vi.fn();
+      timeline.onContextMenu(onMenu);
+      timeline.setMessages([makeMsg({ body: "https://example.com/a" })]);
+      timeline.emitContextMenu("evt1", 1, 2);
+
+      expect(onMenu).toHaveBeenCalledWith({ eventId: "evt1", x: 1, y: 2, selection: "", target: null });
     });
   });
 

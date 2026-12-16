@@ -79,6 +79,20 @@ export interface UpdaterConfig {
   auto_check: boolean;
 }
 
+
+/** `[links]`: how links open. */
+export interface LinksConfig {
+  /** Browser command for opening links; empty means the system default. The
+   *  URL is appended, or replaces `%u`. Ignored on iOS and Android. */
+  browser: string;
+}
+
+/** A browser found on this machine, offered as a preset for `links.browser`. */
+export interface BrowserChoice {
+  name: string;
+  /** The value stored in `links.browser` when it is picked. */
+  command: string;
+}
 /** `[user_colors]` (#45): which treatments show a sender's color, and this
  *  device's local per-user overrides (`"@user:server" → "#rrggbb"`). */
 export interface UserColorsConfig {
@@ -103,6 +117,7 @@ export interface AppConfig {
   home: HomeConfig;
   cache: CacheConfig;
   updater: UpdaterConfig;
+  links: LinksConfig;
   user_colors: UserColorsConfig;
   debug: DebugConfig;
 }
@@ -116,6 +131,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   home: { dm_limit: 12 },
   cache: { image_memory_mb: 150, timeline_rooms: 30 },
   updater: { channel: "stable", auto_check: true },
+  links: { browser: "" },
   user_colors: { name: true, avatar: false, border: false, overrides: {} },
   debug: { devtools: false },
 };
@@ -142,4 +158,18 @@ export async function getDevtoolsSupport(): Promise<DevtoolsSupport> {
 /** Open the Web Inspector. Rejects with why when the build or setting can't. */
 export async function openDevtools(): Promise<void> {
   return invoke<void>("open_devtools");
+}
+
+/**
+ * Choose the browser links open in: "" for the system default, or the command
+ * of one {@link listBrowsers} found. The backend refuses anything else, and
+ * {@link setAppConfig} leaves `links` as stored.
+ */
+export async function setLinkBrowser(command: string): Promise<void> {
+  return invoke<void>("set_link_browser", { command });
+}
+
+/** Browsers installed on this machine (none on mobile). */
+export async function listBrowsers(): Promise<BrowserChoice[]> {
+  return invoke<BrowserChoice[]>("list_browsers");
 }

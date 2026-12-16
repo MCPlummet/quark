@@ -1,15 +1,16 @@
 // Settings → General tab.
 //
 // Confirm-redact, input (vim mode + Enter key), appearance, home, sync, read
-// receipts, help, security, and updates. Migrated from
+// receipts, typing, link browser, help, security, and updates. Migrated from
 // SettingsDialog._buildGeneralTab; behaviour is unchanged — the host now drives
 // it through SettingsTabContext (controls/close/dispatch) instead of `this`.
 
-import { getAppConfig, getDevtoolsSupport, setAppConfig } from "../../../ipc/app_config.js";
-import type { AppConfig, DevtoolsSupport } from "../../../ipc/app_config.js";
+import { getAppConfig, getDevtoolsSupport, listBrowsers, setAppConfig, setLinkBrowser } from "../../../ipc/app_config.js";
+import type { AppConfig, BrowserChoice, DevtoolsSupport } from "../../../ipc/app_config.js";
 import { applyReadReceiptVisibility } from "../../../app/actions.js";
 import { AppState } from "../../../app/state.js";
 import { setUserColorToggles } from "../../../app/user_colors.js";
+import type { SettingsControls } from "../controls.js";
 import type { SettingsTab } from "../types.js";
 
 export const generalTab: SettingsTab = {
@@ -20,8 +21,13 @@ export const generalTab: SettingsTab = {
     const { section, loading } = controls.loadingSection(content);
 
     let cfg: AppConfig;
+    let browsers: BrowserChoice[];
     try {
-      cfg = await getAppConfig();
+      [cfg, browsers] = await Promise.all([
+        getAppConfig(),
+        // Mobile has no browser choice: the OS owns link handling there.
+        ctx.isMobile ? [] : listBrowsers().catch(() => []),
+      ]);
     } catch {
       loading.textContent = "Failed to load config.";
       return;
@@ -31,6 +37,8 @@ export const generalTab: SettingsTab = {
     section.appendChild(controls.sectionTitle("General"));
 
     let draft = structuredClone(cfg);
+    // Saved by a command of its own: setAppConfig leaves `links` as stored.
+    let linkBrowser = cfg.links.browser;
 
     section.appendChild(controls.checkbox(
       "Confirm before redacting messages",
@@ -142,6 +150,10 @@ export const generalTab: SettingsTab = {
       (v) => { draft = { ...draft, general: { ...draft.general, send_typing_notifications: v } }; },
     ));
 
+    if (!ctx.isMobile) section.appendChild(linkSection(controls, browsers, linkBrowser, (browser) => {
+      linkBrowser = browser;
+    }));
+
     // (Session verification / cross-signing and the prompt-to-verify toggle now
     // live in the Account tab.)
 
@@ -195,6 +207,10 @@ export const generalTab: SettingsTab = {
     actions.className = "settings-dialog__actions";
     actions.appendChild(controls.saveButton(async () => {
       await setAppConfig(draft);
+      if (linkBrowser !== cfg.links.browser) {
+        await setLinkBrowser(linkBrowser);
+        cfg.links.browser = linkBrowser;
+      }
       // Apply runtime-visible changes immediately (the vim-mode state listener
       // drives editor behaviour; read-receipt visibility re-seeds/clears here).
       AppState.set("vimMode", draft.general.vim_mode);
@@ -209,3 +225,33 @@ export const generalTab: SettingsTab = {
     content.appendChild(actions);
   },
 };
+
+/**
+ * Settings → General → Link: which browser opens links. The select offers the
+ * system default and every browser `list_browsers` found. Any other command
+ * comes only from config.toml or quarkrc, because Quark runs it and the webview
+ * must not choose what runs. One stored there is listed as it is, so opening
+ * Settings doesn't lose it.
+ */
+export function linkSection(
+  controls: SettingsControls,
+  browsers: BrowserChoice[],
+  current: string,
+  onChange: (browser: string) => void,
+): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.appendChild(controls.sectionTitle("Link"));
+
+  const options: [string, string][] = [
+    ["", "System default browser"],
+    ...browsers.map((b): [string, string] => [b.command, b.name]),
+  ];
+  if (!options.some(([command]) => command === current)) options.push([current, `Custom: ${current}`]);
+  wrap.appendChild(controls.selectRow("Open links in", current, options, onChange));
+
+  const hint = document.createElement("div");
+  hint.className = "settings-dialog__hint";
+  hint.textContent = "For any other command, set browser under [links] in config.toml.";
+  wrap.appendChild(hint);
+  return wrap;
+}

@@ -40,6 +40,21 @@ function revokeActiveBlobUrls(): void {
   _activeBlobUrls.length = 0;
 }
 
+/** A message menu asked for, on the timeline or in a thread panel. */
+export interface MessageMenuRequest {
+  eventId: string;
+  x: number;
+  y: number;
+  /** Text highlighted inside the message, for the selection rows; "" when none is. */
+  selection: string;
+  /**
+   * What was right-clicked, for rows about the thing under the pointer (a
+   * link). Null when the menu came from a button or a long press. The view only
+   * reports it; what it means is the menu builder's business (keyboard.ts).
+   */
+  target: EventTarget | null;
+}
+
 /**
  * The document selection, but only when it actually lies inside `el` — a
  * highlight left over in some other message must not put a "selection" group
@@ -1003,14 +1018,8 @@ export class Timeline {
   private _unreadCount = 0;
   /** Fired when an "(edited)" marker is clicked — passes (eventId, originalBody). */
   private _onShowRevisionHistoryCallback: ((eventId: string, originalBody: string) => void) | null = null;
-  /**
-   * Fired when the user right-clicks (or long-presses) a message — passes
-   * (eventId, x, y, selection), where `selection` is any text highlighted
-   * inside that message, so the menu can offer selection-scoped rows.
-   */
-  private _onContextMenuCallback:
-    | ((eventId: string, x: number, y: number, selection: string) => void)
-    | null = null;
+  /** Fired when the user right-clicks (or long-presses) a message. */
+  private _onContextMenuCallback: ((request: MessageMenuRequest) => void) | null = null;
 
   // ── Read receipts ──────────────────────────────────────────────────────────
   /** Each user's latest-read position: the receipted event ID and its timestamp
@@ -1243,9 +1252,13 @@ export class Timeline {
       const msgEl = target.closest<HTMLElement>("[data-message-id]");
       if (msgEl?.dataset.messageId) {
         e.preventDefault();
-        this._onContextMenuCallback?.(
-          msgEl.dataset.messageId, e.clientX, e.clientY, selectionWithin(msgEl),
-        );
+        this._onContextMenuCallback?.({
+          eventId: msgEl.dataset.messageId,
+          x: e.clientX,
+          y: e.clientY,
+          selection: selectionWithin(msgEl),
+          target: e.target,
+        });
       }
     });
 
@@ -1258,7 +1271,7 @@ export class Timeline {
       resolve: (target) =>
         target.closest<HTMLElement>("[data-message-id]")?.dataset.messageId ?? null,
       onLongPress: (eventId, x, y) =>
-        this._onContextMenuCallback?.(eventId, x, y, this._selectionInMessage(eventId)),
+        this._onContextMenuCallback?.({ eventId, x, y, selection: this._selectionInMessage(eventId), target: null }),
     });
 
     this._scheduleDayRollover();
@@ -1361,11 +1374,8 @@ export class Timeline {
     this._onScrollBottomCallback = cb;
   }
 
-  /**
-   * Register a callback fired when the user right-clicks (or long-presses) a
-   * message — passes (eventId, x, y, selection).
-   */
-  onContextMenu(cb: (eventId: string, x: number, y: number, selection: string) => void): void {
+  /** Register a callback fired when the user right-clicks (or long-presses) a message. */
+  onContextMenu(cb: (request: MessageMenuRequest) => void): void {
     this._onContextMenuCallback = cb;
   }
 
@@ -1376,7 +1386,7 @@ export class Timeline {
    * long-press paths all raise one menu built from one place.
    */
   emitContextMenu(eventId: string, x: number, y: number): void {
-    this._onContextMenuCallback?.(eventId, x, y, this._selectionInMessage(eventId));
+    this._onContextMenuCallback?.({ eventId, x, y, selection: this._selectionInMessage(eventId), target: null });
   }
 
   /** Text highlighted inside a timeline message. */

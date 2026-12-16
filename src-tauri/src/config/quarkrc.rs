@@ -97,6 +97,16 @@ pub struct ParsedRc {
     pub errors: Vec<ParseError>,
 }
 
+impl ParsedRc {
+    /// The value of the last `set name=…` whose value is text.
+    pub fn set_string(&self, name: &str) -> Option<String> {
+        self.directives.iter().rev().find_map(|d| match d {
+            RcDirective::Set(SetOption { name: n, value: OptionValue::Str(value) }) if n == name => Some(value.clone()),
+            _ => None,
+        })
+    }
+}
+
 /// A non-fatal parse error on a specific line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParseError {
@@ -978,5 +988,27 @@ set gif_rating=pg
             &rc.directives[0],
             RcDirective::Unmap(u) if u.map_type == MapType::Timeline
         ));
+    }
+
+    // ── `set browser=` ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_browser_command_keeps_its_single_quoted_words() {
+        let rc = parse_quarkrc("set browser=open -a 'Google Chrome'");
+        assert_eq!(rc.set_string("browser").as_deref(), Some("open -a 'Google Chrome'"));
+    }
+
+    #[test]
+    fn a_double_quote_after_a_space_starts_a_comment() {
+        // Why the presets and DESIGN.md quote a browser's name with single quotes.
+        let rc = parse_quarkrc(r#"set browser=open -a "Google Chrome""#);
+        assert_eq!(rc.set_string("browser").as_deref(), Some("open -a"));
+    }
+
+    #[test]
+    fn set_string_takes_the_last_text_value() {
+        let rc = parse_quarkrc("set browser=firefox\nset browser=chromium\nset browser\nset theme=x");
+        assert_eq!(rc.set_string("browser").as_deref(), Some("chromium"));
+        assert_eq!(rc.set_string("missing"), None);
     }
 }

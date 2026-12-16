@@ -141,13 +141,17 @@ export interface MenuSpec {
  * groups with a plain rule.
  */
 export const MENU_SECTIONS: Readonly<Partial<Record<MenuSurface, Readonly<Record<number, string>>>>> = {
-  message: { 1: "respond", 2: "clipboard", 3: "selection", 4: "save", 5: "event" },
+  message: { 0: "link", 1: "respond", 2: "clipboard", 3: "selection", 4: "save", 5: "event" },
   compose: { 1: "format", 2: "clipboard", 3: "selection", 4: "insert", 5: "draft" },
 };
 
 /** Why a compose-menu row needs no keyboard or touch path of its own. */
 const EDITING_EXEMPT =
   "Restates an editing affordance the platform already gives keyboard and touch users — the text field's own keys and the native selection callout.";
+
+/** Why a link row needs no keyboard or touch path of its own. */
+const LINK_EXEMPT =
+  "Targets the link under the pointer, which only a pointer has. A tap or click on the link already opens it, and on touch the long-press callout copies it.";
 
 /** Why a formatting toggle has no touch path. */
 const FORMAT_EXEMPT =
@@ -445,6 +449,23 @@ const ACTION_LITERALS = [
     ],
     palette: false,
     parityExempt: EDITING_EXEMPT,
+  },
+  {
+    // Offered only when the right-click landed on a link, by the caller
+    // withholding the handler otherwise — the menu's first section, since the
+    // link is the most specific thing under the pointer.
+    id: "open-link",
+    description: "Open the link under the pointer in the browser",
+    menus: [{ surface: "message", label: "Open link", group: 0, order: 1, hint: "↗" }],
+    palette: false,
+    parityExempt: LINK_EXEMPT,
+  },
+  {
+    id: "copy-link",
+    description: "Copy the address of the link under the pointer",
+    menus: [{ surface: "message", label: "Copy link", group: 0, order: 2 }],
+    palette: false,
+    parityExempt: LINK_EXEMPT,
   },
   {
     // Image messages only, and Photos only on a platform with a photo library

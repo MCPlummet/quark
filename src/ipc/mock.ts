@@ -67,6 +67,7 @@ let _mockRoomViews: unknown = null;
 let _mockOwnColor: string | null = "#00aaff";
 /** `[debug]`, kept like the user colors so a saved toggle reads back. */
 let _mockDebug = { devtools: false };
+let _mockLinkBrowser = "";
 
 let _mockUserColors: { name: boolean; avatar: boolean; border: boolean; overrides: Record<string, string> } =
   { name: true, avatar: false, border: false, overrides: {} };
@@ -950,6 +951,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         home: { dm_limit: 12 },
         cache: { image_memory_mb: 150, timeline_rooms: 30 },
         updater: { channel: "stable", auto_check: true },
+        links: { browser: _mockLinkBrowser },
         user_colors: structuredClone(_mockUserColors),
         debug: { ..._mockDebug },
       };
@@ -1123,6 +1125,14 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "get_url_preview":
       return null;
 
+    case "set_link_browser":
+      _mockLinkBrowser = args?.command as string;
+      return null;
+    case "list_browsers":
+      return [
+        { name: "Firefox", command: "firefox" },
+        { name: "Chromium", command: "chromium" },
+      ];
     case "open_external_url": {
       const url = args?.url as string | undefined;
       if (url) window.open(url, "_blank", "noopener,noreferrer");

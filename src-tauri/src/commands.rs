@@ -3154,7 +3154,8 @@ pub async fn get_app_config(
 
 /// Persist updated application configuration to disk and update in-memory state.
 /// Also syncs the media cache size limit when `media.cache_size_mb` changes.
-/// `[user_colors.overrides]` is kept as stored: `set_user_color_override` owns it.
+/// `[user_colors.overrides]` and `[links]` are kept as stored:
+/// `set_user_color_override` and `set_link_browser` own them.
 #[tauri::command]
 pub async fn set_app_config(
     app: tauri::AppHandle,
@@ -3990,7 +3991,8 @@ pub async fn test_notification(app_handle: AppHandle) -> Result<(), String> {
 
 // ─── Shell Commands ──────────────────────────────────────────────────────────
 
-/// Open an http(s) URL in the system browser.
+/// Open an http(s) URL in the browser `[links] browser` names, or the system
+/// default.
 ///
 /// Wraps `tauri-plugin-shell`'s `Shell::open` because the plugin's mobile JS
 /// surface (`plugin:shell|open`) is broken on iOS and Android: the Swift /
@@ -3999,23 +4001,48 @@ pub async fn test_notification(app_handle: AppHandle) -> Result<(), String> {
 /// `{ path, with }`, which fails to decode. Going through the Rust API
 /// serializes the URL as a raw string, which the mobile plugins accept.
 #[tauri::command]
-pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(), String> {
+pub async fn open_external_url(
+    app_handle: AppHandle,
+    config_state: State<'_, Mutex<AppConfig>>,
+    url: String,
+) -> Result<(), String> {
     // Only hand safe, web-style schemes to the OS opener. This is reachable from
     // message links, so the gate must live here, not only in the (bypassable)
     // frontend: `file:`, `javascript:`, `data:`, and OS-specific custom-protocol
     // handlers must never make it to `shell().open`. (`matrix:`/`mxc:` survive
     // HTML sanitization but aren't externally openable resources, so they're
     // dropped here too.)
-    let scheme = url::Url::parse(&url)
-        .map_err(|_| "Invalid URL".to_string())?
-        .scheme()
-        .to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp" | "magnet") {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "mailto" | "ftp" | "magnet") {
         return Err(format!("refusing to open URL with scheme '{scheme}'"));
     }
+    // What was checked is what gets opened, not the string it was parsed from.
+    let url = parsed.to_string();
 
-    // The plugin's handler would inherit Quark's LD_LIBRARY_PATH; see
-    // `desktop_open`.
+    // `[links] browser` takes web links on desktop; `mailto:` and `magnet:`
+    // belong to whatever the OS has registered for them, not a browser. A
+    // browser that fails to start falls back to the default rather than
+    // swallowing the click.
+    if cfg!(desktop) && matches!(scheme, "http" | "https") {
+        let browser = config_state
+            .lock()
+            .map_err(|_| "App config lock poisoned")?
+            .links
+            .browser
+            .clone();
+        if !browser.trim().is_empty() {
+            let link = url.clone();
+            let opened = tauri::async_runtime::spawn_blocking(move || crate::browsers::open_with(&browser, &link)).await;
+            match opened.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!("{e}; opening the link with the system default"),
+            }
+        }
+    }
+
+    // The plugin's handler would inherit Quark's own environment; see
+    // `child_env`.
     #[cfg(target_os = "linux")]
     {
         let _ = app_handle;
@@ -4027,4 +4054,31 @@ pub async fn open_external_url(app_handle: AppHandle, url: String) -> Result<(),
         #[allow(deprecated)]
         app_handle.shell().open(url, None).map_err(|e| e.to_string())
     }
+}
+
+/// Choose the browser links open in: the system default (empty), or the command
+/// of one `list_browsers` found. Nothing else is accepted from the webview,
+/// because Quark runs what is stored here (see `apply_whole_config`).
+#[tauri::command]
+pub async fn set_link_browser(
+    config_state: State<'_, Mutex<AppConfig>>,
+    paths: State<'_, crate::Paths>,
+    command: String,
+) -> Result<(), String> {
+    if !crate::browsers::is_choice(&command, &list_browsers().await) {
+        return Err("Not a browser found on this machine".into());
+    }
+    let path = crate::config::app_config::config_path_in(&paths.config_dir);
+    let mut guard = config_state.lock().map_err(|_| "App config lock poisoned")?;
+    let mut next = guard.clone();
+    next.links.browser = command;
+    crate::config::app_config::save_app_config_to(&path, &next)?;
+    *guard = next;
+    Ok(())
+}
+
+/// Browsers found on this machine, offered as presets for `[links] browser`.
+#[tauri::command]
+pub async fn list_browsers() -> Vec<crate::browsers::Browser> {
+    tauri::async_runtime::spawn_blocking(crate::browsers::detect).await.unwrap_or_default()
 }

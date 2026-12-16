@@ -5,6 +5,8 @@
 #![recursion_limit = "256"]
 
 pub mod apns;
+pub mod browsers;
+pub mod child_env;
 pub mod clipboard_files;
 pub mod commands;
 pub mod config;
@@ -74,12 +76,12 @@ pub fn run() {
         // frame in software on the web process's main thread, which makes
         // scrolling and typing lag. An explicit value always wins.
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && has_nvidia_gpu() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            child_env::set_for_quark("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
         // Hardware video decoders (VA-API / NVDEC) in WebKit's GStreamer pipeline
         // corrupt frames on seek/replay; derank them to NONE so the reliable
         // software decoders (avdec_*, from gst-libav) handle playback instead.
-        std::env::set_var(
+        child_env::set_for_quark(
             "GST_PLUGIN_FEATURE_RANK",
             "vah264dec:NONE,vah265dec:NONE,vavp8dec:NONE,vavp9dec:NONE,vaav1dec:NONE,vaapih264dec:NONE,vaapih265dec:NONE,vaapivp8dec:NONE,vaapivp9dec:NONE,nvh264dec:NONE,nvh265dec:NONE,nvvp8dec:NONE,nvvp9dec:NONE,nvav1dec:NONE",
         );
@@ -348,6 +350,7 @@ pub fn run() {
             commands::get_devtools_support,
             commands::open_devtools,
             commands::set_user_color_override,
+            commands::set_link_browser,
             // Updater
             commands::update_check,
             commands::update_install,
@@ -375,6 +378,7 @@ pub fn run() {
             commands::select_push_distributor,
             // Shell
             commands::open_external_url,
+            commands::list_browsers,
         ])
         .setup(|app| {
             eprintln!("[quark] setup callback running...");
@@ -410,8 +414,17 @@ pub fn run() {
             // Now that we know the directory, load persisted configs and
             // replace the placeholder default values we stashed in managed
             // state at builder time.
-            let loaded_app =
+            let mut loaded_app =
                 config::app_config::load_app_config_from(&config::app_config::config_path_in(&config_dir));
+            // `set browser=` is applied here, from the file on disk, and not with
+            // the frontend's other `set` options: it names a program to run, so
+            // the webview doesn't get to set it (see `commands::set_link_browser`).
+            if let Some(browser) = std::fs::read_to_string(config_dir.join("quarkrc"))
+                .ok()
+                .and_then(|rc| config::quarkrc::parse_quarkrc(&rc).set_string("browser"))
+            {
+                loaded_app.links.browser = browser;
+            }
             let loaded_notif = notifications::load_notification_config_from(&config_dir);
             if let Some(cfg_state) = app.try_state::<Mutex<config::app_config::AppConfig>>() {
                 if let Ok(mut g) = cfg_state.lock() { *g = loaded_app.clone(); }

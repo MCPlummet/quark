@@ -6,6 +6,8 @@ const ipc = vi.hoisted(() => ({
   getAppConfig: vi.fn(),
   setAppConfig: vi.fn(),
   getDevtoolsSupport: vi.fn(),
+  listBrowsers: vi.fn(),
+  setLinkBrowser: vi.fn(),
 }));
 
 vi.mock("../../../ipc/app_config.js", async (importOriginal) => {
@@ -13,7 +15,19 @@ vi.mock("../../../ipc/app_config.js", async (importOriginal) => {
   ipc.getAppConfig.mockImplementation(async () => structuredClone(ipc.config ?? actual.DEFAULT_APP_CONFIG));
   ipc.setAppConfig.mockResolvedValue(undefined);
   ipc.getDevtoolsSupport.mockResolvedValue("none");
-  return { ...actual, getAppConfig: ipc.getAppConfig, setAppConfig: ipc.setAppConfig, getDevtoolsSupport: ipc.getDevtoolsSupport };
+  ipc.setLinkBrowser.mockResolvedValue(undefined);
+  ipc.listBrowsers.mockResolvedValue([
+    { name: "Firefox", command: "firefox" },
+    { name: "Chromium", command: "chromium" },
+  ]);
+  return {
+    ...actual,
+    getAppConfig: ipc.getAppConfig,
+    setAppConfig: ipc.setAppConfig,
+    getDevtoolsSupport: ipc.getDevtoolsSupport,
+    listBrowsers: ipc.listBrowsers,
+    setLinkBrowser: ipc.setLinkBrowser,
+  };
 });
 // The real module pulls in the whole app; the tab only needs this one call.
 vi.mock("../../../app/actions.js", () => ({ applyReadReceiptVisibility: vi.fn() }));
@@ -23,10 +37,10 @@ import { makeControls } from "../controls.js";
 import { DEFAULT_APP_CONFIG } from "../../../ipc/app_config.js";
 import { resetUserColors } from "../../../app/user_colors.js";
 
-async function render(): Promise<HTMLElement> {
+async function render(isMobile = false): Promise<HTMLElement> {
   const content = document.createElement("div");
   document.body.appendChild(content);
-  await generalTab.build({ content, controls: makeControls(), isMobile: false, close: vi.fn(), dispatch: vi.fn() });
+  await generalTab.build({ content, controls: makeControls(), isMobile, close: vi.fn(), dispatch: vi.fn() });
   return content;
 }
 
@@ -116,5 +130,65 @@ describe("General → Debug", () => {
     const content = await render();
     expect(content.textContent).toContain("withDevtools = true");
     expect(button(content)).toBeUndefined();
+  });
+});
+
+describe("General → Link", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    ipc.setAppConfig.mockClear();
+    ipc.setLinkBrowser.mockClear();
+    ipc.config = structuredClone(DEFAULT_APP_CONFIG);
+  });
+
+  const browserSelect = (content: HTMLElement) =>
+    [...content.querySelectorAll<HTMLElement>(".settings-dialog__row")]
+      .find((r) => r.textContent?.startsWith("Open links in"))!
+      .querySelector("select")!;
+  const pick = (sel: HTMLSelectElement, value: string) => {
+    sel.value = value;
+    sel.dispatchEvent(new Event("change"));
+  };
+
+  it("offers the system default and the browsers found", async () => {
+    const content = await render();
+    const sel = browserSelect(content);
+    expect([...sel.options].map((o) => o.textContent)).toEqual(["System default browser", "Firefox", "Chromium"]);
+    expect(sel.selectedOptions[0].textContent).toBe("System default browser");
+  });
+
+  it("saves a picked browser through its own command", async () => {
+    const content = await render();
+    pick(browserSelect(content), "chromium");
+    await save(content);
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
+  });
+
+  // It can only have come from config.toml or quarkrc, and stays until changed.
+  it("shows a command that matches no browser, and leaves it alone on save", async () => {
+    ipc.config!.links.browser = "flatpak run org.mozilla.firefox %u";
+    const content = await render();
+    expect(browserSelect(content).selectedOptions[0].textContent).toBe("Custom: flatpak run org.mozilla.firefox %u");
+    await save(content);
+    expect(ipc.setAppConfig).toHaveBeenCalled();
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+  });
+
+  it("offers no way to type a command", async () => {
+    const content = await render();
+    expect(content.querySelector("input[type=text]")).toBeNull();
+  });
+
+  it("returns to the system default", async () => {
+    ipc.config!.links.browser = "firefox";
+    const content = await render();
+    pick(browserSelect(content), "");
+    await save(content);
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([[""]]);
+  });
+
+  it("is hidden on mobile, where the OS owns links", async () => {
+    const content = await render(true);
+    expect(content.textContent).not.toContain("Open links in");
   });
 });

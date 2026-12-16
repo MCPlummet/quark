@@ -20,7 +20,7 @@
 import { createReactionBar, type ReactionGroup, type ReactionHoverDetail } from "./Reactions.js";
 import { attachLongPress } from "../app/long_press.js";
 import { appendCaption, buildFileAffordance, renderMessageText } from "./message_body.js";
-import { buildReplyPreview, buildVideoAffordance, playVideoInline, selectionWithin, type ReplyPreviewData } from "./Timeline.js";
+import { buildReplyPreview, buildVideoAffordance, playVideoInline, selectionWithin, type MessageMenuRequest, type ReplyPreviewData } from "./Timeline.js";
 import { TimelineSplit, type SplitHost } from "./thread_split.js";
 import { paintUserColor } from "../app/user_colors.js";
 import { UserListCard, type UserResolvers } from "./UserListCard.js";
@@ -110,7 +110,7 @@ export class ThreadView {
 
   private _onClose: (() => void) | null = null;
   private _onFocus: (() => void) | null = null;
-  private _onContextMenu: ((eventId: string, x: number, y: number, selection: string) => void) | null = null;
+  private _onContextMenu: ((request: MessageMenuRequest) => void) | null = null;
   private _onImageClick: ((src: string, alt: string, eventId: string) => void) | null = null;
   private _onJumpOutside: ((eventId: string) => void) | null = null;
   private _onUnresolvedReply: ((eventId: string) => void) | null = null;
@@ -232,7 +232,7 @@ export class ThreadView {
       const id = row?.dataset.messageId;
       if (!id || isProvisional(id)) return;
       e.preventDefault();
-      this._onContextMenu?.(id, e.clientX, e.clientY, selectionWithin(row));
+      this._onContextMenu?.({ eventId: id, x: e.clientX, y: e.clientY, selection: selectionWithin(row), target: e.target });
     });
 
     // Long press → the message's action sheet, as in the timeline: on touch
@@ -244,7 +244,13 @@ export class ThreadView {
         return id && !isProvisional(id) ? id : null;
       },
       onLongPress: (id, x, y) =>
-        this._onContextMenu?.(id, x, y, selectionWithin(this._sheetEl.querySelector<HTMLElement>(`[data-message-id="${id}"]`))),
+        this._onContextMenu?.({
+          eventId: id,
+          x,
+          y,
+          selection: selectionWithin(this._sheetEl.querySelector<HTMLElement>(`[data-message-id="${id}"]`)),
+          target: null,
+        }),
     });
 
     // A reply preview inside the thread jumps within it. Stopped here so the
@@ -304,7 +310,7 @@ export class ThreadView {
   }
 
   /** Right-click, long press or a row's ⋯ button. */
-  onContextMenu(cb: (eventId: string, x: number, y: number, selection: string) => void): void {
+  onContextMenu(cb: (request: MessageMenuRequest) => void): void {
     this._onContextMenu = cb;
   }
 
@@ -767,7 +773,7 @@ export class ThreadView {
     actions.appendChild(button("↩", "Reply in thread (r)", () => bubble("quark:msg-reply", { eventId: msg.id })));
     actions.appendChild(button("⋯", "More actions", (btn) => {
       const r = btn.getBoundingClientRect();
-      this._onContextMenu?.(msg.id, r.left, r.bottom, selectionWithin(row));
+      this._onContextMenu?.({ eventId: msg.id, x: r.left, y: r.bottom, selection: selectionWithin(row), target: null });
     }));
     return actions;
   }
