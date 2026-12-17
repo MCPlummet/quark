@@ -209,6 +209,9 @@ export const generalTab: SettingsTab = {
     const actions = document.createElement("div");
     actions.className = "settings-dialog__actions";
     actions.appendChild(controls.saveButton(async () => {
+      // Read the picked browser before any await: a pick made while this save
+      // is in flight belongs to the next save, not this one.
+      const browser = linkBrowser;
       await setAppConfig(draft);
       // Apply runtime-visible changes immediately (the vim-mode state listener
       // drives editor behaviour; read-receipt visibility re-seeds/clears here).
@@ -225,13 +228,13 @@ export const generalTab: SettingsTab = {
       // The backend refuses a browser it didn't detect (one uninstalled while
       // the dialog was open, or a "Custom: …" row re-picked after another value
       // saved). The rejection propagates so the button still shows [error].
-      if (linkBrowser !== cfg.links.browser) {
-        await setLinkBrowser(linkBrowser);
-        cfg.links.browser = linkBrowser;
+      if (browser !== cfg.links.browser) {
+        await setLinkBrowser(browser);
+        cfg.links.browser = browser;
         // A custom command is gone from the config once another value saves:
         // re-render so its row can't be picked again (the backend would refuse it).
         if (linkEl) {
-          const fresh = linkSection(controls, browsers, linkBrowser, onLinkChange);
+          const fresh = linkSection(controls, browsers, browser, onLinkChange);
           linkEl.replaceWith(fresh);
           linkEl = fresh;
         }

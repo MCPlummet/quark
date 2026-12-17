@@ -235,6 +235,36 @@ describe("General → Link", () => {
     expect([...browserSelect(content).options].map((o) => o.textContent)).toContain("Custom: flatpak run org.mozilla.firefox %u");
   });
 
+  it("applies nothing when the config itself is refused", async () => {
+    AppState.set("vimMode", true);
+    ipc.setAppConfig.mockRejectedValueOnce(new Error("write failed"));
+    const content = await render();
+    checkbox(content, "Vim mode (modal editing with Normal/Insert/Command modes)").click();
+    pick(browserSelect(content), "chromium");
+    await save(content);
+    expect(AppState.get("vimMode")).toBe(true);
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+    expect(saveButton(content).textContent).toBe("[error]");
+  });
+
+  it("saves the browser picked when save was pressed, not one picked mid-save", async () => {
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "chromium");
+    saveButton(content).click();
+    pick(sel, "firefox");
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
+    // The later pick is still pending, so the next save sends it.
+    ipc.setLinkBrowser.mockClear();
+    saveButton(content).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["firefox"]]);
+  });
+
   it("is hidden on mobile, where the OS owns links", async () => {
     const content = await render(true);
     expect(content.textContent).not.toContain("Open links in");
