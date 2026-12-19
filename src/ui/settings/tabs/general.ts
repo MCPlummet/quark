@@ -150,9 +150,12 @@ export const generalTab: SettingsTab = {
       (v) => { draft = { ...draft, general: { ...draft.general, send_typing_notifications: v } }; },
     ));
 
-    if (!ctx.isMobile) section.appendChild(linkSection(controls, browsers, linkBrowser, (browser) => {
-      linkBrowser = browser;
-    }));
+    const onLinkChange = (browser: string): void => { linkBrowser = browser; };
+    let linkEl: HTMLElement | null = null;
+    if (!ctx.isMobile) {
+      linkEl = linkSection(controls, browsers, linkBrowser, onLinkChange);
+      section.appendChild(linkEl);
+    }
 
     // (Session verification / cross-signing and the prompt-to-verify toggle now
     // live in the Account tab.)
@@ -206,13 +209,14 @@ export const generalTab: SettingsTab = {
     const actions = document.createElement("div");
     actions.className = "settings-dialog__actions";
     actions.appendChild(controls.saveButton(async () => {
+      // Read the picked browser before any await: a pick made while this save
+      // is in flight belongs to the next save, not this one.
+      const browser = linkBrowser;
       await setAppConfig(draft);
-      if (linkBrowser !== cfg.links.browser) {
-        await setLinkBrowser(linkBrowser);
-        cfg.links.browser = linkBrowser;
-      }
       // Apply runtime-visible changes immediately (the vim-mode state listener
       // drives editor behaviour; read-receipt visibility re-seeds/clears here).
+      // This runs before the link browser saves, so a refused browser can't
+      // leave the rest of the saved config un-applied until restart.
       AppState.set("vimMode", draft.general.vim_mode);
       AppState.set("sendKeyBehavior", draft.general.send_key_behavior);
       const receiptsChanged = draft.general.show_read_receipts !== cfg.general.show_read_receipts;
@@ -221,6 +225,24 @@ export const generalTab: SettingsTab = {
       // Opting out withdraws a live announcement (the typing wiring listens).
       AppState.set("sendTypingNotices", draft.general.send_typing_notifications);
       setUserColorToggles(draft.user_colors);
+      // The backend refuses a browser it didn't detect (one uninstalled while
+      // the dialog was open, or a "Custom: …" row re-picked after another value
+      // saved). The rejection propagates so the button still shows [error].
+      if (browser !== cfg.links.browser) {
+        await setLinkBrowser(browser);
+        cfg.links.browser = browser;
+        // A custom command is gone from the config once another value saves:
+        // re-render so its row can't be picked again (the backend would refuse it).
+        // Keep a browser picked mid-save if it is still offered, so the select
+        // and the next save agree; a re-picked Custom row falls back to `browser`.
+        if (linkEl) {
+          const offered = linkBrowser === "" || browsers.some((b) => b.command === linkBrowser);
+          if (!offered) linkBrowser = browser;
+          const fresh = linkSection(controls, browsers, linkBrowser, onLinkChange);
+          linkEl.replaceWith(fresh);
+          linkEl = fresh;
+        }
+      }
     }));
     content.appendChild(actions);
   },

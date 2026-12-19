@@ -36,6 +36,7 @@ import { generalTab } from "./general.js";
 import { makeControls } from "../controls.js";
 import { DEFAULT_APP_CONFIG } from "../../../ipc/app_config.js";
 import { resetUserColors } from "../../../app/user_colors.js";
+import { AppState } from "../../../app/state.js";
 
 async function render(isMobile = false): Promise<HTMLElement> {
   const content = document.createElement("div");
@@ -185,6 +186,123 @@ describe("General → Link", () => {
     pick(browserSelect(content), "");
     await save(content);
     expect(ipc.setLinkBrowser.mock.calls).toEqual([[""]]);
+  });
+
+  const saveButton = (content: HTMLElement) =>
+    [...content.querySelectorAll("button")].find((b) => b.textContent === "[save]" || b.textContent === "[saved!]" || b.textContent === "[error]")!;
+
+  // #200: a refused browser used to skip the AppState block after it.
+  it("still applies the rest of the config when the browser is refused", async () => {
+    AppState.set("vimMode", true);
+    AppState.set("sendTypingNotices", true);
+    ipc.setLinkBrowser.mockRejectedValueOnce(new Error("unknown browser"));
+    const content = await render();
+    checkbox(content, "Vim mode (modal editing with Normal/Insert/Command modes)").click();
+    checkbox(content, "Let others see when I'm typing").click();
+    checkbox(content, "Avatar outline").click();
+    pick(browserSelect(content), "chromium");
+    await save(content);
+    expect(ipc.setAppConfig).toHaveBeenCalledTimes(1);
+    expect(AppState.get("vimMode")).toBe(false);
+    expect(AppState.get("sendTypingNotices")).toBe(false);
+    expect(document.documentElement.classList.contains("uc-avatar")).toBe(true);
+    // The failure is still surfaced, and the unsaved browser is retried next save.
+    expect(saveButton(content).textContent).toBe("[error]");
+    ipc.setLinkBrowser.mockClear();
+    saveButton(content).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
+  });
+
+  it("drops the Custom row once another browser has saved", async () => {
+    ipc.config!.links.browser = "flatpak run org.mozilla.firefox %u";
+    const content = await render();
+    pick(browserSelect(content), "firefox");
+    await save(content);
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["firefox"]]);
+    const sel = browserSelect(content);
+    expect([...sel.options].map((o) => o.textContent)).toEqual(["System default browser", "Firefox", "Chromium"]);
+    expect(sel.value).toBe("firefox");
+    expect(content.textContent?.match(/Open links in/g)?.length).toBe(1);
+  });
+
+  it("keeps the Custom row when the browser save fails", async () => {
+    ipc.config!.links.browser = "flatpak run org.mozilla.firefox %u";
+    ipc.setLinkBrowser.mockRejectedValueOnce(new Error("unknown browser"));
+    const content = await render();
+    pick(browserSelect(content), "firefox");
+    await save(content);
+    expect([...browserSelect(content).options].map((o) => o.textContent)).toContain("Custom: flatpak run org.mozilla.firefox %u");
+  });
+
+  it("applies nothing when the config itself is refused", async () => {
+    AppState.set("vimMode", true);
+    ipc.setAppConfig.mockRejectedValueOnce(new Error("write failed"));
+    const content = await render();
+    checkbox(content, "Vim mode (modal editing with Normal/Insert/Command modes)").click();
+    pick(browserSelect(content), "chromium");
+    await save(content);
+    expect(AppState.get("vimMode")).toBe(true);
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+    expect(saveButton(content).textContent).toBe("[error]");
+  });
+
+  it("saves the browser picked when save was pressed, not one picked mid-save", async () => {
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "chromium");
+    saveButton(content).click();
+    pick(sel, "firefox");
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
+    // The later pick is still pending: the re-rendered select shows it, and
+    // the next save sends it.
+    expect(browserSelect(content).value).toBe("firefox");
+    ipc.setLinkBrowser.mockClear();
+    saveButton(content).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["firefox"]]);
+  });
+
+  it("falls back to the saved browser when the Custom row is re-picked mid-save", async () => {
+    const custom = "flatpak run org.mozilla.firefox %u";
+    ipc.config!.links.browser = custom;
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "firefox");
+    saveButton(content).click();
+    pick(sel, custom);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    // The Custom row is gone, so the select and the next save both use firefox.
+    const fresh = browserSelect(content);
+    expect([...fresh.options].map((o) => o.value)).not.toContain(custom);
+    expect(fresh.value).toBe("firefox");
+    ipc.setLinkBrowser.mockClear();
+    saveButton(content).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+    expect(saveButton(content).textContent).toBe("[saved!]");
+  });
+
+  it("ignores a second save while the first is in flight", async () => {
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "chromium");
+    saveButton(content).click();
+    pick(sel, "firefox");
+    saveButton(content).click();
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setAppConfig).toHaveBeenCalledTimes(1);
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
   });
 
   it("is hidden on mobile, where the OS owns links", async () => {
