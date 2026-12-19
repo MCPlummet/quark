@@ -168,14 +168,26 @@ export function makeControls(): SettingsControls {
       btn.type = "button";
       btn.className = "settings-dialog__btn";
       btn.textContent = "[save]";
+      // One save at a time. A save reads the tab's state, awaits the backend,
+      // then applies what it saved; two in flight interleave those steps, and
+      // whichever finishes last decides the UI whatever the backend kept.
+      let busy = false;
+      let reset: ReturnType<typeof setTimeout> | undefined;
       btn.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true;
+        btn.disabled = true;
+        clearTimeout(reset);
         try {
           await onClick();
           btn.textContent = "[saved!]";
         } catch {
           btn.textContent = "[error]";
+        } finally {
+          busy = false;
+          btn.disabled = false;
         }
-        setTimeout(() => { btn.textContent = "[save]"; }, 1500);
+        reset = setTimeout(() => { btn.textContent = "[save]"; }, 1500);
       });
       return btn;
     },

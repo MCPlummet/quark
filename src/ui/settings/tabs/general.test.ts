@@ -258,11 +258,51 @@ describe("General → Link", () => {
     finish();
     await new Promise((r) => setTimeout(r, 0));
     expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
-    // The later pick is still pending, so the next save sends it.
+    // The later pick is still pending: the re-rendered select shows it, and
+    // the next save sends it.
+    expect(browserSelect(content).value).toBe("firefox");
     ipc.setLinkBrowser.mockClear();
     saveButton(content).click();
     await new Promise((r) => setTimeout(r, 0));
     expect(ipc.setLinkBrowser.mock.calls).toEqual([["firefox"]]);
+  });
+
+  it("falls back to the saved browser when the Custom row is re-picked mid-save", async () => {
+    const custom = "flatpak run org.mozilla.firefox %u";
+    ipc.config!.links.browser = custom;
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "firefox");
+    saveButton(content).click();
+    pick(sel, custom);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    // The Custom row is gone, so the select and the next save both use firefox.
+    const fresh = browserSelect(content);
+    expect([...fresh.options].map((o) => o.value)).not.toContain(custom);
+    expect(fresh.value).toBe("firefox");
+    ipc.setLinkBrowser.mockClear();
+    saveButton(content).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+    expect(saveButton(content).textContent).toBe("[saved!]");
+  });
+
+  it("ignores a second save while the first is in flight", async () => {
+    let finish!: () => void;
+    ipc.setAppConfig.mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const content = await render();
+    const sel = browserSelect(content);
+    pick(sel, "chromium");
+    saveButton(content).click();
+    pick(sel, "firefox");
+    saveButton(content).click();
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ipc.setAppConfig).toHaveBeenCalledTimes(1);
+    expect(ipc.setLinkBrowser.mock.calls).toEqual([["chromium"]]);
   });
 
   it("is hidden on mobile, where the OS owns links", async () => {

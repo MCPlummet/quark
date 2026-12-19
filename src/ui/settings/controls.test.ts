@@ -31,6 +31,24 @@ describe("SettingsControls", () => {
     expect(picked).toBe("b");
   });
 
+  it("saveButton runs one save at a time", async () => {
+    const c = makeControls();
+    let finish!: () => void;
+    const onClick = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+    const btn = c.saveButton(onClick);
+    btn.dispatchEvent(new MouseEvent("click"));
+    expect(btn.disabled).toBe(true);
+    // Dispatched directly, so a disabled button's click still reaches the guard.
+    btn.dispatchEvent(new MouseEvent("click"));
+    expect(onClick).toHaveBeenCalledTimes(1);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(btn.disabled).toBe(false);
+    expect(btn.textContent).toBe("[saved!]");
+    btn.dispatchEvent(new MouseEvent("click"));
+    expect(onClick).toHaveBeenCalledTimes(2);
+  });
+
   it("sectionTitle uses the settings class", () => {
     const c = makeControls();
     expect(c.sectionTitle("X").className).toContain("settings-dialog__section-title");

@@ -233,8 +233,12 @@ export const generalTab: SettingsTab = {
         cfg.links.browser = browser;
         // A custom command is gone from the config once another value saves:
         // re-render so its row can't be picked again (the backend would refuse it).
+        // Keep a browser picked mid-save if it is still offered, so the select
+        // and the next save agree; a re-picked Custom row falls back to `browser`.
         if (linkEl) {
-          const fresh = linkSection(controls, browsers, browser, onLinkChange);
+          const offered = linkBrowser === "" || browsers.some((b) => b.command === linkBrowser);
+          if (!offered) linkBrowser = browser;
+          const fresh = linkSection(controls, browsers, linkBrowser, onLinkChange);
           linkEl.replaceWith(fresh);
           linkEl = fresh;
         }
