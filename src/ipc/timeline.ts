@@ -2,7 +2,7 @@
 
 import { invoke } from "./invoke.js";
 import { inSendOrder } from "./send_order.js";
-import type { TimelineEvent, TimelinePage, EventContextPage, TimelineForwardPage, CachedTimelinePage } from "./types.js";
+import type { DecryptedEvent, TimelineEvent, TimelinePage, EventContextPage, TimelineForwardPage, CachedTimelinePage } from "./types.js";
 
 export type { TimelineEvent, TimelinePage, EventContextPage, TimelineForwardPage, CachedTimelinePage };
 
@@ -66,6 +66,15 @@ export async function getEventContext(
  */
 export async function getEvent(roomId: string, eventId: string): Promise<TimelineEvent | null> {
   return invoke<TimelineEvent | null>("get_event", { roomId, eventId });
+}
+
+/**
+ * Try again to decrypt events that could not be when they were read, from their
+ * `encrypted_source`. Returns those that can be now. Asks only the key store,
+ * not the homeserver. Matches the Rust `decrypt_events` command.
+ */
+export async function decryptEvents(roomId: string, sources: string[]): Promise<DecryptedEvent[]> {
+  return invoke<DecryptedEvent[]>("decrypt_events", { roomId, sources });
 }
 
 /**

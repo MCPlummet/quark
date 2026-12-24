@@ -89,6 +89,11 @@ pub struct TimelineEvent {
     /// JSON-serialized EncryptedFile for E2EE video thumbnails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_thumbnail_encryption_info: Option<String>,
+    /// On an event that could not be decrypted (`msg_type` is
+    /// `m.room.encrypted`): the event as it was received, for
+    /// [`decrypt_events`] to try again once its key has arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_source: Option<String>,
     /// Aggregated reactions from the same fetch batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionGroup>,
@@ -423,6 +428,7 @@ fn index_msg_to_event(m: crate::search_index::IndexedMessage) -> TimelineEvent {
         media_encryption_info: None,
         media_thumbnail_url: None,
         media_thumbnail_encryption_info: None,
+        encrypted_source: None,
         reactions: Vec::new(),
     }
 }
@@ -802,8 +808,21 @@ pub(crate) fn convert_raw_message_like(
         )) => Some(convert_sync_sticker(ev)),
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(
             SyncMessageLikeEvent::Original(ev),
-        )) => Some(convert_sync_encrypted(ev)),
+        )) => Some(undecryptable(ev, raw)),
         _ => None,
+    }
+}
+
+/// An event that could not be decrypted, with what it takes to try again.
+fn undecryptable(
+    ev: matrix_sdk::ruma::events::OriginalSyncMessageLikeEvent<
+        matrix_sdk::ruma::events::room::encrypted::RoomEncryptedEventContent,
+    >,
+    raw: &Raw<AnySyncTimelineEvent>,
+) -> TimelineEvent {
+    TimelineEvent {
+        encrypted_source: Some(raw.json().get().to_owned()),
+        ..convert_sync_encrypted(ev)
     }
 }
 
@@ -846,7 +865,7 @@ fn aggregate_chunk(
                 AnySyncTimelineEvent::MessageLike(
                     AnySyncMessageLikeEvent::RoomEncrypted(SyncMessageLikeEvent::Original(ev)),
                 ) => {
-                    events.push(convert_sync_encrypted(ev));
+                    events.push(undecryptable(ev, &raw));
                 }
                 _ => {}
             }
@@ -950,6 +969,7 @@ fn convert_sync_sticker(ev: matrix_sdk::ruma::events::OriginalSyncMessageLikeEve
         media_encryption_info: enc,
         media_thumbnail_url: None,
         media_thumbnail_encryption_info: None,
+        encrypted_source: None,
         reactions: vec![],
     }
 }
@@ -985,6 +1005,7 @@ fn convert_sync_encrypted(
         media_encryption_info: None,
         media_thumbnail_url: None,
         media_thumbnail_encryption_info: None,
+        encrypted_source: None,
         reactions: vec![],
     }
 }
@@ -1051,6 +1072,7 @@ pub(crate) fn convert_sync_room_message(ev: OriginalSyncRoomMessageEvent) -> Tim
         media_encryption_info: content.media_encryption_info,
         media_thumbnail_url: content.media_thumbnail_url,
         media_thumbnail_encryption_info: content.media_thumbnail_encryption_info,
+        encrypted_source: None,
         reactions: vec![],
     }
 }
@@ -1707,31 +1729,10 @@ pub async fn get_event_context(
     let mut events: Vec<TimelineEvent> = Vec::new();
 
     // events_before is reverse-chronological (newest first), so reverse it
-    for ev in response.events_before.into_iter().rev() {
-        if let Ok(deserialized) = ev.raw().deserialize() {
-            if let Some(te) = convert_sync_timeline_event(deserialized) {
-                events.push(te);
-            }
-        }
-    }
-
-    // Target event
-    if let Some(target) = response.event {
-        if let Ok(deserialized) = target.raw().deserialize() {
-            if let Some(te) = convert_sync_timeline_event(deserialized) {
-                events.push(te);
-            }
-        }
-    }
-
+    events.extend(response.events_before.iter().rev().filter_map(|ev| convert_raw_message_like(ev.raw())));
+    events.extend(response.event.iter().filter_map(|ev| convert_raw_message_like(ev.raw())));
     // events_after is already chronological
-    for ev in response.events_after {
-        if let Ok(deserialized) = ev.raw().deserialize() {
-            if let Some(te) = convert_sync_timeline_event(deserialized) {
-                events.push(te);
-            }
-        }
-    }
+    events.extend(response.events_after.iter().filter_map(|ev| convert_raw_message_like(ev.raw())));
 
     Ok(EventContextPage {
         events,
@@ -1824,6 +1825,43 @@ pub(crate) async fn decrypted(
         }
     }
     event
+}
+
+/// What an event that could not be decrypted turned out to be.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecryptedEvent {
+    pub event_id: String,
+    /// `None` when it is not a message Quark draws (a poll, a call, …).
+    pub event: Option<TimelineEvent>,
+}
+
+/// Try again to decrypt events that could not be when they were read, from
+/// their [`TimelineEvent::encrypted_source`]. Returns those that can be now.
+///
+/// Room keys often arrive after the messages they decrypt (#203). This needs
+/// only the key store, so what is on screen can be brought up to date without
+/// reading any of it from the homeserver again.
+pub async fn decrypt_events(
+    client: &Client,
+    room_id: &str,
+    sources: Vec<String>,
+) -> Result<Vec<DecryptedEvent>, String> {
+    let room_id = RoomId::parse(room_id).map_err(|e| format!("Invalid room ID: {e}"))?;
+    let room = client
+        .get_room(&room_id)
+        .ok_or_else(|| format!("Room {} not found", room_id))?;
+
+    let mut out = Vec::new();
+    for source in sources {
+        let Ok(raw) = Raw::<AnySyncTimelineEvent>::from_json_string(source) else { continue };
+        let Ok(Some(event_id)) = raw.get_field::<String>("event_id") else { continue };
+        let event = convert_raw_message_like(&decrypted(&room, raw).await);
+        if event.as_ref().is_some_and(|e| e.msg_type == "m.room.encrypted") {
+            continue;
+        }
+        out.push(DecryptedEvent { event_id, event });
+    }
+    Ok(out)
 }
 
 /// Redact (delete) a message.
@@ -1992,6 +2030,7 @@ mod tests {
             media_encryption_info: None,
             media_thumbnail_url: None,
             media_thumbnail_encryption_info: None,
+            encrypted_source: None,
             reactions: vec![],
         }
     }

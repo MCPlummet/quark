@@ -158,8 +158,8 @@ describe("the sync echo of a message this device sent (#143)", () => {
   });
 
   it("is drawn when a rebuild removed the send's bubble before the echo arrived", () => {
-    // The send returned, then reloadCurrentRoomTimeline rebuilt the rows from
-    // a page read before the send landed.
+    // The send returned, then the room was opened again and its rows rebuilt
+    // from a page read before the send landed.
     _ownSentEventIds.add(MINE);
 
     expect(deliver(text())).toBe(true);

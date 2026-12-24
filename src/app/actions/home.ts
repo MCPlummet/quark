@@ -23,7 +23,7 @@ import {
   _mediaToBlobUrl,
   resolveUserStatus,
 } from "./context.js";
-import { roomKeysMark, roomKeysSince } from "../room_keys.js";
+import { isUndecryptable, roomKeysMark, roomKeysSince } from "../room_keys.js";
 import { selectRoom, selectSpace } from "./rooms.js";
 import { pickAndUploadAvatar } from "./profile.js";
 
@@ -226,14 +226,15 @@ export function homeViewHandleMessage(roomId: string, event: TimelineEvent): voi
         {
           body: event.body,
           msgType: event.msg_type,
-          isUtd: event.msg_type === "m.room.encrypted",
+          isUtd: isUndecryptable(event),
           sender: event.sender,
         },
         ownUserId,
       );
       const fromPartner = !!event.sender && event.sender !== ownUserId;
       homeView.updateBubble(roomId, snippet, event.timestamp, fromPartner);
-      _undecryptableRooms.delete(roomId);
+      if (isUndecryptable(event)) _undecryptableRooms.add(roomId);
+      else _undecryptableRooms.delete(roomId);
     }
     return;
   }

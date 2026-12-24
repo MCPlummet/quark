@@ -4,7 +4,7 @@
 //!
 //! - Tell the frontend which rooms received keys. What it shows was read from
 //!   `/messages` and decrypted with the keys held at that moment, so it has to
-//!   read a room again to see it decrypted.
+//!   have those events decrypted again (`timeline::decrypt_events`).
 //! - Ask the key backup again for keys it did not have yet
 //!   ([`retry_backup_downloads`]).
 
@@ -53,7 +53,7 @@ pub fn watch(client: &Client, app: tauri::AppHandle) {
 /// The stream is a broadcast channel that holds only a few updates (16), and
 /// each key fetched from the backup is one. A reader that falls behind loses the
 /// oldest and is told only that it did, so every room is announced then: the
-/// frontend reads again only what it shows as undecryptable.
+/// frontend tries again only what it shows as undecryptable.
 async fn announce_room_keys<E>(
     updates: impl Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
     all_rooms: impl Fn() -> Vec<String>,
@@ -212,7 +212,7 @@ async fn download_from_backup(client: &Client, room_id: &OwnedRoomId, session_id
 mod tests {
     use super::*;
     use crate::matrix::test_support::{joined_rooms, own_join, RemoteSession, TestHomeserver};
-    use crate::matrix::timeline::get_timeline;
+    use crate::matrix::timeline::{decrypt_events, get_timeline};
     use serde_json::{json, Value};
     use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, ResponseTemplate};
@@ -346,6 +346,36 @@ mod tests {
 
         shown(&hs, room).await;
         assert!(hs.wait_for_requests(BACKUP, 1).await);
+    }
+
+    /// What is on screen is decrypted from what it holds: the events that can be
+    /// read now come back, the rest don't, and the homeserver is not asked.
+    #[tokio::test]
+    async fn events_already_loaded_are_decrypted_without_reading_them_again() {
+        let hs = TestHomeserver::new().await;
+        let room = "!held:example.org";
+        hs.sync(joined_rooms(&[(room, vec![own_join()])])).await;
+        let (mut alice, mut bob) = (RemoteSession::new(room), RemoteSession::new(room));
+        hs.mount_messages(vec![
+            alice.message("$2", ALICE, 2, "hello"),
+            bob.message("$1", "@bob:example.org", 1, "never readable"),
+        ])
+        .await;
+        let held = get_timeline(&hs.client, room, 50, None).await.expect("timeline").events;
+        let sources: Vec<String> = held.into_iter().filter_map(|e| e.encrypted_source).collect();
+        assert_eq!(sources.len(), 2);
+        let decrypt = || decrypt_events(&hs.client, room, sources.clone());
+        assert!(decrypt().await.expect("decrypt").is_empty(), "no key yet");
+
+        alice.deliver_key_to(&hs.client).await;
+        let requests = hs.requests_to("/rooms/").await;
+        let decrypted = decrypt().await.expect("decrypt");
+        assert_eq!(decrypted.len(), 1);
+        assert_eq!(decrypted[0].event_id, "$2");
+        let event = decrypted[0].event.as_ref().expect("a message");
+        assert_eq!((event.body.as_str(), event.timestamp), ("hello", 2));
+        assert_eq!(event.encrypted_source, None);
+        assert_eq!(hs.requests_to("/rooms/").await, requests);
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ import { clearRoomNotificationsIpc } from "../../ipc/notifications.js";
 import { muteRoom, unmuteRoom } from "../notifications.js";
 import { enterHomeView, exitHomeView } from "./home.js";
 import { refreshTypingIndicator } from "../typing.js";
-import { isUndecryptable, nothingDecrypted, roomKeysMark, roomKeysSince } from "../room_keys.js";
+import { isUndecryptable, nothingDecrypted, roomKeysMark, roomKeysSince, withDecrypted, type Decrypted } from "../room_keys.js";
 
 import type { RoomMember, SpaceChild, TimelineEvent, EventContextPage } from "../../ipc/types.js";
 import type { AppConfig } from "../../ipc/app_config.js";
@@ -72,6 +72,7 @@ import {
   setMediaCacheLimit,
 } from "./context.js";
 import { closeThread, openThread, openThreadEvents } from "./threads.js";
+import { decryptShownEvents } from "./room_keys.js";
 import { refreshInvites } from "./invites.js";
 import { cancelReply, cancelEdit } from "./messages.js";
 import { openRoomSettings } from "./dialogs.js";
@@ -103,8 +104,6 @@ const _roomTimelineCache = new Map<string, CachedRoomTimeline>();
  * fetch could land on top of the second's.
  */
 let _selectRoomSeq = 0;
-/** The latest open is still waiting for its page. */
-let _openPending = false;
 /** Max events retained per room (cap memory; the live tail is what matters). */
 const ROOM_TIMELINE_CACHE_CAP = 200;
 /** Events fetched for the first paint. Smaller = faster first-ever open. */
@@ -184,6 +183,13 @@ export function appendRoomTimelineCache(roomId: string, event: TimelineEvent): v
   if (entry.events.length > ROOM_TIMELINE_CACHE_CAP) {
     entry.events.splice(0, entry.events.length - ROOM_TIMELINE_CACHE_CAP);
   }
+}
+
+/** Put events that can be decrypted now into a room's cached tail, so the next
+ *  visit doesn't open on the placeholders. */
+export function updateRoomTimelineCache(roomId: string, decrypted: Decrypted): void {
+  const entry = _roomTimelineCache.get(roomId);
+  if (entry) entry.events = withDecrypted(entry.events, decrypted);
 }
 
 /** Unsent compose text per room, restored when the room is reopened (#34). */
@@ -287,7 +293,6 @@ export async function selectRoom(
   paginationState.nextBatch = null;
   paginationState.reachedStart = false;
   setContextView(false);
-  paginationState.contextFocusEventId = null;
   paginationState.paginationLoading = false;
   paginationState.paginationLoadingForward = false;
   // Drop the previous room's read receipts so they can't bleed onto the new
@@ -402,11 +407,8 @@ export async function selectRoom(
 
   // Room keys that arrive from here on may have missed the page below.
   const keysMark = roomKeysMark();
-  _openPending = true;
-  const settleOpen = () => {
-    if (!isLatest() || !_openPending) return;
-    _openPending = false;
-    if (roomKeysSince(keysMark, roomId)) void refreshTimelineForKeys();
+  const decryptIfKeysCame = () => {
+    if (isLatest() && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
   };
 
   try {
@@ -465,7 +467,7 @@ export async function selectRoom(
     _downloadMessageImages(events, timeline);
     void _downloadReactionEmoji(events);
     _downloadInlineEmoji(timeline);
-    settleOpen();
+    decryptIfKeysCame();
 
     // Members arrive asynchronously — update display names and avatars when ready
     const members = await membersPromise;
@@ -536,7 +538,6 @@ export async function selectRoom(
     if (isLatest()) {
       showError(`Failed to load timeline: ${err instanceof Error ? err.message : String(err)}`);
     }
-    settleOpen();
   }
 
   // Cancel any active reply if we changed rooms
@@ -663,7 +664,7 @@ async function loadMoreMessages(): Promise<void> {
     paginationState.paginationLoading = false;
     timeline.hideLoadingMore();
   }
-  if (lockedPage && roomKeysSince(keysMark, roomId)) void refreshTimelineForKeys();
+  if (lockedPage && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 }
 
 /**
@@ -731,7 +732,7 @@ async function loadMoreMessagesForward(): Promise<void> {
     paginationState.paginationLoadingForward = false;
     timeline.hideLoadingMore();
   }
-  if (lockedPage && roomKeysSince(keysMark, roomId)) void refreshTimelineForKeys();
+  if (lockedPage && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 }
 
 /**
@@ -773,9 +774,8 @@ export async function jumpToMessage(eventId: string): Promise<void> {
       showError("The original message is no longer available");
       return;
     }
-    paginationState.contextFocusEventId = eventId;
-    _renderContextPage(ctx, eventId, { scrollToFocus: true });
-    if (roomKeysSince(keysMark, roomId)) void refreshTimelineForKeys();
+    _renderContextPage(ctx, eventId);
+    if (roomKeysSince(keysMark, roomId)) void decryptShownEvents();
   } catch (err) {
     showError(`Failed to load message: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -874,18 +874,10 @@ async function _fetchReplyPreview(roomId: string, eventId: string): Promise<void
 }
 
 /**
- * Render an event-context page into the timeline and set the matching
- * pagination state. Shared by `jumpToMessage` (initial jump) and
- * `reloadCurrentRoomTimeline` (re-fetch when keys arrive).
- *
- * - `scrollToFocus`: scroll to the focused event after render (initial jump).
- *   When false, scroll position is preserved (silent refresh in place).
+ * Render an event-context page into the timeline, scrolled to the focused
+ * event, and set the matching pagination state.
  */
-function _renderContextPage(
-  ctx: EventContextPage,
-  focusEventId: string,
-  opts: { scrollToFocus: boolean },
-): void {
+function _renderContextPage(ctx: EventContextPage, focusEventId: string): void {
   const { timeline } = getComponents();
 
   paginationState.prevBatch = ctx.prev_batch;
@@ -896,16 +888,12 @@ function _renderContextPage(
   const threadRootCounts = _buildThreadRootCounts(ctx.events);
   const mainEvents = _applyEdits(ctx.events).filter((e) => !e.thread_root);
   const messages = mainEvents.map((e) => timelineEventToMessage(e, ctx.events, threadRootCounts));
-  if (opts.scrollToFocus) {
-    // skipAutoScroll prevents setMessages from scheduling _scrollToBottom calls
-    // that would override the scrollToMessage that follows.
-    timeline.setMessages(messages, { skipAutoScroll: true });
-    requestAnimationFrame(() => {
-      timeline.scrollToMessage(focusEventId);
-    });
-  } else {
-    timeline.setMessages(messages, { preserveScroll: true });
-  }
+  // skipAutoScroll prevents setMessages from scheduling _scrollToBottom calls
+  // that would override the scrollToMessage that follows.
+  timeline.setMessages(messages, { skipAutoScroll: true });
+  requestAnimationFrame(() => {
+    timeline.scrollToMessage(focusEventId);
+  });
 
   _downloadMessageImages(ctx.events, timeline);
   _downloadInlineEmoji(timeline);
@@ -978,7 +966,6 @@ export async function jumpToLatest(): Promise<void> {
     paginationState.nextBatch = null;
     paginationState.reachedStart = page.reached_start;
     setContextView(false);
-    paginationState.contextFocusEventId = null;
 
     AppState.set("currentTimeline", page.events);
     _putRoomTimeline(roomId, page.events, page.reached_start);
@@ -987,7 +974,7 @@ export async function jumpToLatest(): Promise<void> {
     const messages = mainEvents.map((e) => timelineEventToMessage(e, page.events, threadRootCounts));
     timeline.setMessages(messages);
     timeline.selectLast();
-    if (roomKeysSince(keysMark, roomId)) void refreshTimelineForKeys();
+    if (roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 
     _downloadMessageImages(page.events, timeline);
     _downloadInlineEmoji(timeline);
@@ -995,175 +982,6 @@ export async function jumpToLatest(): Promise<void> {
   } catch (err) {
     showError(`Failed to load latest messages: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-/**
- * `fetched` plus the live tail that arrived while it was being fetched: the
- * held events after the last one already held when the fetch started
- * (`heldBefore`), less any the page has.
- *
- * Live events append to `currentTimeline` and older history prepends, so the
- * position tells them apart, not timestamps. A federated event's clock can run
- * behind the page and still be new, and the page keeps its own order. An event
- * that was held before and is missing from the page (redacted server-side, say)
- * is not brought back.
- */
-function _mergeLiveTail(
-  fetched: TimelineEvent[],
-  held: readonly TimelineEvent[],
-  heldBefore: ReadonlySet<string>,
-): TimelineEvent[] {
-  let start = held.length;
-  while (start > 0 && !heldBefore.has(held[start - 1].event_id)) start--;
-  // Nothing held before is still held: the list was replaced meanwhile, so
-  // there is no tail to tell apart from it.
-  if (start === 0) return fetched;
-  const inPage = new Set(fetched.map((e) => e.event_id));
-  const tail = held.slice(start).filter((e) => !inPage.has(e.event_id));
-  return tail.length === 0 ? fetched : [...fetched, ...tail];
-}
-
-/** True if both lists hold the same events in the same order. */
-function _sameEvents(a: readonly TimelineEvent[], b: readonly TimelineEvent[]): boolean {
-  return a.length === b.length && a.every((e, i) => e.event_id === b[i].event_id);
-}
-
-/** Waits before a key reload whose fetch failed is tried again. The SDK does
- *  not retry a request the network failed, and the keys are announced once. */
-const KEY_RELOAD_RETRY_MS = [2_000, 10_000, 30_000, 120_000];
-/** The open (`_selectRoomSeq`) a key reload is running for, or null. */
-let _keyReloadFor: number | null = null;
-/** Cuts short the wait before the running key reload's next attempt. */
-let _retryKeyReloadNow: (() => void) | null = null;
-
-/**
- * Bring the open room up to date with room keys that just arrived.
- *
- * One reload at a time: keys come in bursts, and of two overlapping reloads the
- * one that read its page first could land last and put placeholders back that
- * the other had replaced. Keys that arrive while a reload is running make it
- * run once more after it. A failed fetch is tried again a few times while the
- * room stays open. (#203)
- */
-export async function refreshTimelineForKeys(): Promise<void> {
-  const roomId = AppState.get("currentRoomId");
-  // A room still waiting for its page checks for keys once the page is in.
-  if (!roomId || _openPending) return;
-  const open = _selectRoomSeq;
-  if (_keyReloadFor === open) {
-    _retryKeyReloadNow?.(); // keys came in, so the connection is up
-    return;
-  }
-  const stillOpen = () => open === _selectRoomSeq && AppState.get("currentRoomId") === roomId;
-
-  _keyReloadFor = open;
-  try {
-    let failures = 0;
-    while (stillOpen()) {
-      const mark = roomKeysMark();
-      if (await reloadCurrentRoomTimeline()) {
-        if (!roomKeysSince(mark, roomId)) return;
-        failures = 0;
-        continue;
-      }
-      const delay = KEY_RELOAD_RETRY_MS[failures++];
-      if (delay === undefined) return;
-      let wake!: () => void;
-      const woken = new Promise<void>((resolve) => { wake = resolve; });
-      const timer = setTimeout(wake, delay);
-      _retryKeyReloadNow = wake;
-      await woken;
-      clearTimeout(timer);
-      if (_retryKeyReloadNow === wake) _retryKeyReloadNow = null;
-    }
-  } finally {
-    if (_keyReloadFor === open) _keyReloadFor = null;
-  }
-}
-
-/**
- * Re-load the current room's timeline and re-render in place (preserving
- * scroll). Called when new room keys arrive (post-verification / key-backup
- * restore) so stale "🔒 unable to decrypt" placeholders refresh to plaintext —
- * the backend re-decrypts with the now-available keys on (re-)fetch.
- *
- * In context view the window was fetched via `room.event_with_context()` using
- * only the keys available at jump time; if that was before keys arrived, every
- * event is stuck on the UTD placeholder. So re-fetch the same context window
- * (centered on `contextFocusEventId`) and re-render preserving scroll, rather
- * than reloading the live tail (which would yank the user out of the window).
- *
- * Guarded on the currently-rendered timeline actually containing an
- * undecryptable event: room keys arrive frequently in a busy E2EE room, and an
- * unconditional rebuild on every receipt would repeatedly reset the user's
- * scroll position (and discard in-context pagination) — felt as the scroll
- * "locking up". A reload only changes anything when something is still UTD, and
- * the rows are left alone when what it fetched decrypts none of them either: a
- * key that never comes would otherwise have every other key rebuild the room.
- *
- * Returns false if the fetch failed, with the current render left in place.
- */
-export async function reloadCurrentRoomTimeline(): Promise<boolean> {
-  const roomId = AppState.get("currentRoomId");
-  if (!roomId) return true;
-  const open = _selectRoomSeq;
-  // A room switch, or the same room opened again, during an await below: what
-  // was fetched is older than that open's own page.
-  const replaced = () => open !== _selectRoomSeq || roomId !== AppState.get("currentRoomId");
-
-  // Nothing undecryptable on screen → a rebuild would be pure churn. Skip it.
-  const currentEvents = AppState.get("currentTimeline");
-  if (!currentEvents.some(isUndecryptable)) return true;
-
-  if (isInContextView()) {
-    const focusEventId = paginationState.contextFocusEventId;
-    if (!focusEventId) return true;
-    let ctx;
-    try {
-      ctx = await getEventContext(roomId, focusEventId, 25);
-    } catch {
-      return false;
-    }
-    if (replaced() || nothingDecrypted(AppState.get("currentTimeline"), ctx.events)) return true;
-    _renderContextPage(ctx, focusEventId, { scrollToFocus: false });
-    return true;
-  }
-
-  const { timeline } = getComponents();
-  // Whatever is held after these when the fetch returns arrived live meanwhile.
-  const heldBefore = new Set(currentEvents.map((e) => e.event_id));
-  let page;
-  try {
-    page = await openRoomTimeline(roomId, ROOM_OPEN_LIMIT);
-  } catch {
-    return false;
-  }
-  if (replaced()) return true;
-
-  const { reached_start } = page;
-  // Events that landed (live sync echo / own just-sent message) while the fetch
-  // was in flight may be missing from the fetched page, which was read before
-  // them. Rebuilding from the page alone would erase them from view until the
-  // next reload (#143), so carry them over after it.
-  const held = AppState.get("currentTimeline");
-  const events = _mergeLiveTail(page.events, held, heldBefore);
-  paginationState.reachedStart = reached_start;
-  // Older history loaded on top of the page makes the lists differ, and then
-  // the rebuild has to happen: the fetch reset the backend's pagination to the
-  // page's end, so what is held must end there too.
-  if (_sameEvents(held, events) && nothingDecrypted(held, events)) return true;
-  AppState.set("currentTimeline", events);
-  _putRoomTimeline(roomId, events, reached_start);
-
-  const threadRootCounts = _buildThreadRootCounts(events);
-  const mainEvents = _applyEdits(events).filter((e) => !e.thread_root);
-  const messages = mainEvents.map((e) => timelineEventToMessage(e, events, threadRootCounts));
-  timeline.setMessages(messages, { preserveScroll: true });
-
-  _downloadMessageImages(events, timeline);
-  _downloadInlineEmoji(timeline);
-  void _downloadReactionEmoji(events);
-  return true;
 }
 
 /**

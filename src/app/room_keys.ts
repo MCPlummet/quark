@@ -40,3 +40,24 @@ export function nothingDecrypted(held: readonly TimelineEvent[], fetched: readon
   const still = new Set(fetched.filter(isUndecryptable).map((e) => e.event_id));
   return held.every((e) => !isUndecryptable(e) || still.has(e.event_id));
 }
+
+/** Undecryptable events that can be read now, by ID; null for one that turned
+ *  out not to be a message. */
+export type Decrypted = ReadonlyMap<string, TimelineEvent | null>;
+
+/** `events` with the undecryptable ones that can be read now in their places.
+ *  What reached the held copy in the clear since it was fetched (reactions, its
+ *  thread's reply count) stays with it. */
+export function withDecrypted(events: readonly TimelineEvent[], decrypted: Decrypted): TimelineEvent[] {
+  return events.flatMap((held) => {
+    const now = isUndecryptable(held) ? decrypted.get(held.event_id) : undefined;
+    if (now === undefined) return [held];
+    if (now === null) return [];
+    return [{
+      ...now,
+      reactions: held.reactions,
+      thread_reply_count: held.thread_reply_count,
+      thread_latest_reply_ts: held.thread_latest_reply_ts,
+    }];
+  });
+}

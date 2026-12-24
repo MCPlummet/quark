@@ -65,6 +65,7 @@ export {
   getTimeline,
   getEventContext,
   getEvent,
+  decryptEvents,
   paginateForward,
   openRoomTimeline,
   loadOlderTimeline,

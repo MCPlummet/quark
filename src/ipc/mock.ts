@@ -443,6 +443,8 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       const targetId = (args?.eventId as string) ?? "";
       return MOCK_TIMELINE.find((e) => e.event_id === targetId) ?? null;
     }
+    case "decrypt_events":
+      return [];
     case "paginate_forward": {
       // Mock token format: "mock-next-<index>" — index is the next event to return
       const after = args?.after as string ?? "";

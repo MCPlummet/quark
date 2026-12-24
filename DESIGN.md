@@ -1840,11 +1840,17 @@ Shows the running app version, a "Quark on GitHub" link (opens like any other li
     `app/actions/room_keys.ts`). `quark://sync/room_keys` names the rooms that received keys, or every
     joined room if the SDK's key stream dropped updates. Keys are announced once, so everything that keeps
     its own copy of a message handles them: the timeline, an open thread, the banner of a reply whose
-    original isn't loaded, the pinned-messages dialog and the Home canvas. Each reads again only if it is
+    original isn't loaded, the pinned-messages dialog and the Home canvas. Each does something only if it is
     showing something undecryptable, and redraws only if that changed something. Whoever fetches messages
-    checks afterwards whether keys came while the page was on its way; the timeline's reloads run one at a
-    time and retry a failed fetch after 2 s, 10 s, 30 s and 2 min while the room stays open. Going back to a
-    room compares its cached rows with the fresh page by what is undecryptable, not only by event.
+    checks afterwards whether keys came while the page was on its way. Going back to a room compares its
+    cached rows with the fresh page by what is undecryptable, not only by event.
+  - An undecryptable event carries its ciphertext (`encrypted_source`). The timeline and the thread panel
+    hand that to `decrypt_events`, which needs only the key store, and redraw the rows that can be read now
+    in their places (`Timeline.replaceMessages`). They don't read the room again: that returns only its
+    newest messages, and would drop the older history a reader has loaded and their place in it.
+  - A message that can't be decrypted when it arrives is shown right away as "🔒 unable to decrypt", counts
+    as unread like any other, and decrypts in place. It gives no toast or system notification, then or when
+    its key arrives.
   - The SDK asks the key backup once per undecryptable message, 100 ms after it, and then backs off from
     that key in memory for one minute, doubling up to a day. The user's other session often uploads the key
     a few seconds later, so for a synced message Quark asks again after 15 s, then 1, 5 and 30 min after

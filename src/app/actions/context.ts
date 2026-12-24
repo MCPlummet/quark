@@ -91,10 +91,6 @@ export const paginationState = {
   /** Live (cache-backed) path: true once back-pagination has reached the start
    *  of the room's history. Replaces the `prevBatch === null` signal there. */
   reachedStart: false,
-  /** Event ID the context window is centered on (the jumped-to message). Set
-   *  when entering context view; used to re-fetch the same window when room
-   *  keys arrive so undecryptable events in it can re-decrypt. Null when live. */
-  contextFocusEventId: null as string | null,
   /** Prevents concurrent backward "load more" fetches. */
   paginationLoading: false,
   /** Prevents concurrent forward "load more" fetches. */

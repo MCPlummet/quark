@@ -6,6 +6,7 @@ import type { TimelineEvent, IncomingVerificationRequest, VerificationUpdate, Ve
 import { refreshRooms, selectRoom, resolveDisplayName, applyIncomingReaction, handleIncomingVerificationRequest, handleVerificationUpdate, handleOwnTrustChanged, catchUpPendingVerificationRequests, ensureSenderAvatarDownloaded, applyIncomingRedaction, isInContextView, handleRoomKeysReceived, homeViewHandlePresence, recordLiveEvent, renderLiveEvent } from "./actions.js";
 import { showToast } from "../ui/NotificationToast.js";
 import { handleIncomingMessage } from "./notifications.js";
+import { isUndecryptable } from "./room_keys.js";
 import { recordTyping, setupTypingIndicator, clearTypingState } from "./typing.js";
 
 // ── Tauri event types ─────────────────────────────────────────────────────────
@@ -180,6 +181,10 @@ export async function startSync(components: AppComponents): Promise<() => void> 
           roomList.updateRoomBadge(payload.room_id, updatedRoom.unread_count, updatedRoom.notification_count);
         }
       }
+
+      // Nothing to say about a message we can't read yet. The OS notification
+      // path is silent for these too.
+      if (isUndecryptable(payload.event)) return;
 
       // Trigger in-app toast when window is focused (OS notification is handled
       // by the Rust backend when the window is not focused).

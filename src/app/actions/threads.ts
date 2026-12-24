@@ -28,7 +28,8 @@ import {
   _downloadInlineEmoji,
 } from "./context.js";
 import { armReply, armedReply, disarmReply, refreshComposeBanner, setThreadSnippet } from "./compose_target.js";
-import { isUndecryptable, nothingDecrypted, roomKeysMark, roomKeysSince } from "../room_keys.js";
+import { isUndecryptable, roomKeysMark, roomKeysSince, withDecrypted, type Decrypted } from "../room_keys.js";
+import { decryptShownEvents } from "./room_keys.js";
 import type { ReplyPreviewData } from "../../ui/ReplyPreview.js";
 
 /** Class on `.quark-layout` while a thread is open: dims everything but the
@@ -218,70 +219,46 @@ export async function openThread(eventId: string, opts: { focusEventId?: string 
   // Custom emoji render with their mxc:// parked in data-mxc until resolved.
   _downloadInlineEmoji(threadView);
   if (opts.focusEventId) threadView.scrollToMessage(opts.focusEventId);
-  if (roomKeysSince(keysMark, roomId)) void refreshOpenThreadForKeys();
+  if (roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 }
-
-/** The thread root a key refresh is running for, or null. */
-let _keyRefreshFor: string | null = null;
 
 /**
- * Read the open thread again after its room received keys, and redraw in place
- * the messages they decrypted. The panel holds its own copy of the thread, and
- * opening a thread that is already open does not load it again, so without this
- * a reply stayed undecryptable until the thread was closed (#203).
+ * Redraw in place the messages of the open thread that can be decrypted now.
+ * The panel holds its own copy of the thread, and opening a thread that is
+ * already open does not load it again, so without this a reply stayed
+ * undecryptable until the thread was closed (#203).
+ *
+ * Call it once `currentTimeline` is up to date: that has the replies which
+ * arrived live, and the thread's edits.
  */
-export async function refreshOpenThreadForKeys(): Promise<void> {
-  const roomId = AppState.get("currentRoomId");
-  const rootId = AppState.get("threadRootEventId");
-  if (!roomId || !rootId || _keyRefreshFor === rootId) return;
-  const stillOpen = () => AppState.get("threadRootEventId") === rootId && AppState.get("currentRoomId") === roomId;
-
-  _keyRefreshFor = rootId;
-  try {
-    let keysMark: number;
-    do {
-      if (!_threadEvents.some(isUndecryptable)) return;
-      keysMark = roomKeysMark();
-      const { events } = await getThreadTimeline(roomId, rootId);
-      if (!stillOpen()) return;
-      _applyDecryptedToThread(events);
-    } while (roomKeysSince(keysMark, roomId));
-  } catch {
-    // Non-fatal: the panel keeps what it shows, and the next keys try again.
-    // (The backend has already retried a network failure a few times.)
-  } finally {
-    if (_keyRefreshFor === rootId) _keyRefreshFor = null;
-  }
-}
-
-/** Put the events of `fetched` that the open thread holds undecryptable, and
- *  that are readable now, in their place. */
-function _applyDecryptedToThread(fetched: readonly TimelineEvent[]): void {
-  if (nothingDecrypted(_threadEvents, fetched)) return;
+export function applyDecryptedToThread(decrypted: Decrypted): void {
+  if (!AppState.get("threadRootEventId")) return;
   const { threadView } = getComponents();
-  const readable = new Map(fetched.filter((e) => !isUndecryptable(e)).map((e) => [e.event_id, e]));
-  const decrypted: TimelineEvent[] = [];
-  const edits: TimelineEvent[] = [];
-  _threadEvents = _threadEvents.flatMap((held) => {
-    const now = isUndecryptable(held) ? readable.get(held.event_id) : undefined;
-    if (!now) return [held];
-    // An edit looks like a message until it is decrypted; then it has no row.
-    (now.is_edit ? edits : decrypted).push(now);
-    return now.is_edit ? [] : [now];
-  });
+  _threadEvents = withDecrypted(_threadEvents, decrypted).filter((e) => !e.is_edit);
 
-  for (const e of edits) {
-    threadView.removeMessage(e.event_id);
-    if (e.relates_to_event_id) applyEditToOpenThread(e.relates_to_event_id, e.body, e.formatted_body ?? undefined);
+  const rows: TimelineEvent[] = [];
+  const edits: TimelineEvent[] = [];
+  for (const [id, now] of decrypted) {
+    if (now?.is_edit) edits.push(now);
+    // By the panel's rows: a reply that arrived live is not in `_threadEvents`.
+    if (!threadView.hasMessage(id)) continue;
+    // An edit looks like a message until it is decrypted; then it has no row.
+    if (now && !now.is_edit) rows.push(roomCopy(id) ?? _threadEvents.find((e) => e.event_id === id) ?? now);
+    else threadView.removeMessage(id);
   }
-  for (const e of decrypted) {
+  for (const e of rows) {
     threadView.replaceMessage(timelineEventToThreadMessage(e, _threadEvents, AppState.get("currentTimeline")));
+    threadView.updateReplyPreview(e.event_id, replyPreviewFor(e.event_id, _threadEvents, AppState.get("currentTimeline")));
     if (e.event_id === AppState.get("threadRootEventId")) {
       setThreadSnippet(rootSnippet(e));
       refreshComposeBanner();
     }
   }
-  _downloadMessageImages(decrypted, {
+  for (const e of edits.sort((a, b) => a.timestamp - b.timestamp)) {
+    if (e.relates_to_event_id) applyEditToOpenThread(e.relates_to_event_id, e.body, e.formatted_body ?? undefined);
+  }
+  if (rows.length === 0 && edits.length === 0) return;
+  _downloadMessageImages(rows, {
     updateMessageMedia: (id: string, url: string) => threadView.updateMessageMedia(id, url),
   });
   _downloadInlineEmoji(threadView);
