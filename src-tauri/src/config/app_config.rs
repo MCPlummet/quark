@@ -216,6 +216,20 @@ pub struct LinksConfig {
     /// `open -a 'Google Chrome'`). Ignored on iOS and Android.
     #[serde(default)]
     pub browser: String,
+    /// The command `set browser=` in `quarkrc` names, which wins over `browser`
+    /// for as long as the line is there. In memory only: [`load_app_config_in`]
+    /// sets it and [`save_app_config_to`] leaves it out, so deleting the line is
+    /// enough to stop using it (#200). The webview is told, so Settings can say
+    /// what is in effect, but nothing deserialized can set it.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub rc_browser: Option<String>,
+}
+
+impl LinksConfig {
+    /// The browser command in effect; empty means the system default.
+    pub fn effective_browser(&self) -> &str {
+        self.rc_browser.as_deref().unwrap_or(&self.browser)
+    }
 }
 
 // ─── Root config ─────────────────────────────────────────────────────────────
@@ -374,6 +388,20 @@ pub fn load_app_config_from(path: &std::path::Path) -> AppConfig {
     }
 }
 
+/// Load `<dir>/config.toml`, with what the backend itself takes from
+/// `<dir>/quarkrc` laid over it.
+///
+/// That is only `set browser=`: it names a program to run, so the webview,
+/// which applies every other `set` option, doesn't get to set it (see
+/// `commands::set_link_browser`).
+pub fn load_app_config_in(dir: &std::path::Path) -> AppConfig {
+    let mut config = load_app_config_from(&config_path_in(dir));
+    config.links.rc_browser = std::fs::read_to_string(dir.join("quarkrc"))
+        .ok()
+        .and_then(|rc| crate::config::quarkrc::parse_quarkrc(&rc).set_string("browser"));
+    config
+}
+
 /// A whole-config write (`set_app_config`) applied over `current`: the
 /// incoming config, except two parts other commands own.
 ///
@@ -391,14 +419,17 @@ pub fn apply_whole_config(current: &AppConfig, mut incoming: AppConfig) -> AppCo
     incoming
 }
 
-/// Serialize config and write it to `path`.
+/// Serialize config and write it to `path`, without what came from `quarkrc`
+/// ([`LinksConfig::rc_browser`]).
 pub fn save_app_config_to(path: &std::path::Path, config: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
 
-    let content = toml::to_string_pretty(config)
+    let mut stored = config.clone();
+    stored.links.rc_browser = None;
+    let content = toml::to_string_pretty(&stored)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
 
     std::fs::write(path, content)
@@ -570,6 +601,45 @@ mod whole_config_write_tests {
         let mut draft = AppConfig::default();
         draft.links.browser = "sh -c 'touch /tmp/x'".into();
         assert_eq!(apply_whole_config(&current, draft).links.browser, "firefox");
+    }
+
+    #[test]
+    fn the_quarkrc_browser_wins_but_is_never_saved() {
+        // The startup `set` pass and every Settings save write the whole config
+        // back. That used to copy the quarkrc value into config.toml, where it
+        // outlived the line it came from (#200).
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path_in(dir.path());
+        let mut stored = AppConfig::default();
+        stored.links.browser = "firefox".into();
+        save_app_config_to(&path, &stored).unwrap();
+        std::fs::write(dir.path().join("quarkrc"), "set browser=chromium\n").unwrap();
+
+        let loaded = load_app_config_in(dir.path());
+        assert_eq!(loaded.links.effective_browser(), "chromium");
+        let saved = apply_whole_config(&loaded, AppConfig::default());
+        assert_eq!(saved.links.effective_browser(), "chromium", "still in effect after a save");
+        save_app_config_to(&path, &saved).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("chromium"));
+
+        std::fs::write(dir.path().join("quarkrc"), "").unwrap();
+        assert_eq!(load_app_config_in(dir.path()).links.effective_browser(), "firefox");
+    }
+
+    #[test]
+    fn an_empty_quarkrc_browser_means_the_system_default() {
+        let links = LinksConfig { browser: "firefox".into(), rc_browser: Some(String::new()) };
+        assert_eq!(links.effective_browser(), "");
+    }
+
+    #[test]
+    fn the_quarkrc_browser_is_shown_to_the_webview_but_not_taken_from_it() {
+        let mut config = AppConfig::default();
+        config.links.rc_browser = Some("sh -c 'touch /tmp/x'".into());
+        let sent = serde_json::to_value(&config).unwrap();
+        assert_eq!(sent["links"]["rc_browser"], "sh -c 'touch /tmp/x'");
+        let received: AppConfig = serde_json::from_value(sent).unwrap();
+        assert_eq!(received.links.rc_browser, None);
     }
 
     #[test]

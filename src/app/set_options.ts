@@ -56,7 +56,7 @@ export function applySetOptions(cfg: AppConfig, sets: SetOption[]): AppConfig {
       case "update_channel": if (value === "stable" || value === "beta") updated.updater.channel = value; break;
       case "auto_update":    if (typeof value === "boolean") updated.updater.auto_check = value; break;
       // links
-      case "browser":        break; // The backend's: it names a program to run (see lib.rs).
+      case "browser":        break; // The backend's: it names a program to run (see `load_app_config_in`).
       // debug
       case "devtools":       if (typeof value === "boolean") updated.debug.devtools = value; break;
       default:

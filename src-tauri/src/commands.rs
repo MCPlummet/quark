@@ -4026,8 +4026,8 @@ pub async fn open_external_url(
             .lock()
             .map_err(|_| "App config lock poisoned")?
             .links
-            .browser
-            .clone();
+            .effective_browser()
+            .to_string();
         if !browser.trim().is_empty() {
             let link = url.clone();
             let opened = tauri::async_runtime::spawn_blocking(move || crate::browsers::open_with(&browser, &link)).await;
@@ -4055,7 +4055,8 @@ pub async fn open_external_url(
 
 /// Choose the browser links open in: the system default (empty), or the command
 /// of one `list_browsers` found. Nothing else is accepted from the webview,
-/// because Quark runs what is stored here (see `apply_whole_config`).
+/// because Quark runs what is stored here (see `apply_whole_config`). A
+/// `set browser=` in `quarkrc` still wins over it (`LinksConfig::rc_browser`).
 #[tauri::command]
 pub async fn set_link_browser(
     config_state: State<'_, Mutex<AppConfig>>,
