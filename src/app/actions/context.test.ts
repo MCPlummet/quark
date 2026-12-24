@@ -525,6 +525,15 @@ describe("timelineEventToMessage", () => {
     expect(timelineEventToMessage(reply, [reply]).replyTo?.body).toBe("from the server");
   });
 
+  it("resolves the name on an original fetched before the members arrived (#167)", () => {
+    const cached = { eventId: "$fetched", senderName: "@alice:x", body: "from the server" };
+    _replyPreviewCache.set("$fetched", cached);
+    const reply = makeEvent({ event_id: "$reply", in_reply_to: "$fetched" });
+    expect(timelineEventToMessage(reply, [reply]).replyTo?.senderName).toBe("@alice:x");
+    _memberDisplayName.set("@alice:x", "Alice");
+    expect(timelineEventToMessage(reply, [reply]).replyTo?.senderName).toBe("Alice");
+  });
+
   it("quotes the edited text of an edited original", () => {
     const parent = makeEvent({ event_id: "$parent", body: "tpyo" });
     const edit = makeEvent({

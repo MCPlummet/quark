@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import type { RoomInfo, SpaceChild } from "../../ipc/types.js";
+import type { RoomInfo, RoomMember, SpaceChild } from "../../ipc/types.js";
 
 // refreshRooms is what `quark://sync/rooms` drives, so it is the path a room
 // joined, left or moved from another client takes into the UI. Before #14 it
@@ -49,7 +49,7 @@ function child(id: string, over: Partial<SpaceChild> = {}): SpaceChild {
 const SPACE = child("!work:x", { is_space: true, name: "Work" });
 
 let roomList: InstanceType<typeof RoomList>;
-let timeline: { setMessages: ReturnType<typeof vi.fn>; updateSenderName: ReturnType<typeof vi.fn> };
+let timeline: Record<"setMessages" | "updateSenderName" | "updateSenderNames", ReturnType<typeof vi.fn>>;
 const spaceStrip = { setSpaces: vi.fn(), setActiveSpace: vi.fn(), hasResolvedAvatar: () => true };
 const listed = () =>
   Array.from(roomList.getElement().querySelectorAll<HTMLElement>(".room-list__item")).map((e) => e.dataset.roomId);
@@ -58,7 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   roomList = new RoomList();
   document.body.appendChild(roomList.getElement());
-  timeline = { setMessages: vi.fn(), updateSenderName: vi.fn() };
+  timeline = { setMessages: vi.fn(), updateSenderName: vi.fn(), updateSenderNames: vi.fn() };
   const roomHeader = { setRoom: vi.fn() };
   const input = { setAttachmentRoom: vi.fn() };
   setComponents({ roomList, spaceStrip, timeline, roomHeader, input } as never);
@@ -273,6 +273,11 @@ describe("setOwnRoomNickname", () => {
 
   it("shows the new name in the open room at once, then re-reads members", async () => {
     vi.useFakeTimers();
+    const member = (user_id: string, display_name: string | null): RoomMember =>
+      ({ user_id, display_name, avatar_url: null, power_level: "member", presence: null });
+    vi.mocked(ipc.getRoomMembers).mockResolvedValueOnce([
+      member("@me:x", "room me"), member("@bob:x", "Bob"), member("@nameless:x", null),
+    ]);
     try {
       await setOwnRoomNickname("!a:x", "  room me  ");
       expect(ipc.setRoomNickname).toHaveBeenCalledWith("!a:x", "room me");
@@ -280,6 +285,8 @@ describe("setOwnRoomNickname", () => {
       expect(ipc.getRoomMembers).not.toHaveBeenCalled();
       await vi.runAllTimersAsync();
       expect(ipc.getRoomMembers).toHaveBeenCalledWith("!a:x");
+      // The whole list in one call, so a big room costs one pass (#167).
+      expect(timeline.updateSenderNames.mock.calls).toEqual([[new Map([["@me:x", "room me"], ["@bob:x", "Bob"]])]]);
     } finally {
       vi.useRealTimers();
     }
