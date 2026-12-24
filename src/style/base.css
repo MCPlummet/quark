@@ -514,7 +514,7 @@ body.quark-room-dragging * {
 .thread-view {
   position: absolute;
   inset: 0;
-  /* Above the timeline's own overlays: loading indicator (1), jump button (10). */
+  /* Above the timeline's own overlays: loading indicator (4), jump button (10). */
   z-index: 15;
 }
 
@@ -1155,7 +1155,9 @@ body.quark-room-dragging * {
   font-size: calc(var(--font-size) - 2px);
   padding: 4px 12px;
   background: var(--bg);
-  z-index: 1;
+  /* The scroller is no stacking context, so this ranks against the rows' own
+     parts: level with the highest of them (the avatars) and later in the DOM. */
+  z-index: 4;
 }
 
 .timeline__jump-to-latest {
@@ -1271,6 +1273,12 @@ body.quark-room-dragging * {
   top: 0px;
   margin-top: 5px;
   margin-bottom: 4px;
+  /* WebKit composites a sticky element inside a scroller, and then every
+     positioned element painted after it that might overlap it: without this,
+     most rows in the list got a layer of their own and scrolling dropped to
+     30-40 fps on iOS (#167). Painted above the rows' own parts (the highest is
+     .read-receipts, 3), avatars leave the rest of the list in one layer. */
+  z-index: 4;
 }
 
 .message-group__avatar {
