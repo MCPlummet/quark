@@ -58,7 +58,8 @@ describe("Timeline sender names (#167)", () => {
   });
 
   it("keeps names through the cull that a history prepend schedules", () => {
-    timeline.setMessages(manyMsgs(400));
+    // Rendered from its start, as it is whenever a page of history arrives.
+    timeline.setMessages(manyMsgs(250));
     timeline.updateSenderNames(NAMES);
     expectResolved();
 
