@@ -1153,28 +1153,29 @@ export class Timeline {
       this._scrolledUp = distanceFromBottom > 40;
       this._updateJumpToLatestVisibility();
 
-      // Prefetch older history ~one viewport before the top — but only when the
-      // approach would start a *server* fetch (`_renderStart === 0`). That fetch
-      // is async, so overlapping it with the scrolling still to come hides its
-      // latency: the messages are usually buffered by the time the top arrives.
-      // The buffered-window extend (`_renderStart > 0`) inserts a chunk at the
-      // top, which `column-reverse` anchors with no scrollTop write — so it stays
-      // smooth under a fast fling and can stay edge-triggered (80px). Guarded on
-      // !_stickToBottom so a room opened at the tail (where distanceFromTop is
-      // ~0 while pinned) doesn't fire a spurious history fetch before the user
-      // has scrolled up at all.
-      const prefetchMargin = this._renderStart === 0 ? this._el.clientHeight : 80;
-      if (!this._stickToBottom && distanceFromTop < prefetchMargin && !this._scrollTopFired) {
+      // Get more ~one viewport before either end of what is rendered. A server
+      // fetch is async, so overlapping it with the scrolling still to come hides
+      // its latency. Rows already in the buffer are inserted at once, but a fling
+      // that has run into the edge by then loses its speed there, and past the
+      // bottom edge the insert shows the wrong end of the new rows for a frame.
+      // Guarded on !_stickToBottom so a room opened at the tail (where
+      // distanceFromTop is ~0 while pinned) doesn't fire a spurious history fetch
+      // before the user has scrolled up at all.
+      const margin = this._el.clientHeight;
+      if (!this._stickToBottom && distanceFromTop < margin && !this._scrollTopFired) {
         this._scrollTopFired = true;
         this._handleScrollNearTop();
-      } else if (distanceFromTop >= prefetchMargin || this._stickToBottom) {
+      } else if (distanceFromTop >= margin || this._stickToBottom) {
         this._scrollTopFired = false;
       }
 
-      if (distanceFromBottom < 80 && !this._scrollBottomFired) {
+      // With nothing buffered below there is only context view's forward fetch,
+      // which stays edge-triggered.
+      const bottomMargin = this._renderEnd < this._messages.length ? margin : 80;
+      if (distanceFromBottom < bottomMargin && !this._scrollBottomFired) {
         this._scrollBottomFired = true;
         this._handleScrollNearBottom();
-      } else if (distanceFromBottom >= 80) {
+      } else if (distanceFromBottom >= bottomMargin) {
         this._scrollBottomFired = false;
       }
     });
@@ -3026,25 +3027,33 @@ export class Timeline {
   // ── Windowed rendering ───────────────────────────────────────────────────
 
   private _handleScrollNearTop(): void {
-    if (this._renderStart > 0) {
-      // More buffered (already-fetched) history to render. Inserting a chunk at
-      // the top is anchored by `column-reverse` with no scrollTop write, so it
-      // stays smooth under a fast fling — no momentum to fight.
+    // Rows already fetched come first, enough to fill the margin. Inserting at
+    // the top is anchored by `column-reverse` with no scrollTop write, so it stays
+    // smooth under a fast fling — no momentum to fight.
+    while (this._renderStart > 0) {
       this._extendWindowUp();
-    } else {
-      // Reached the oldest rendered message: a real server fetch starts. The
-      // prepend that follows inserts at the top and is anchored by `column-reverse`
-      // with no scrollTop write — nothing for WebKit's momentum engine to clobber.
-      this._onScrollTopCallback?.();
+      if (this._distanceFromTop >= this._el.clientHeight) {
+        // Done, unlike a fetch — and a fling can cross all of it in one event.
+        this._scrollTopFired = false;
+        return;
+      }
     }
+    // Reached the oldest rendered message: a real server fetch starts. The
+    // prepend that follows inserts at the top and is anchored by `column-reverse`
+    // with no scrollTop write — nothing for WebKit's momentum engine to clobber.
+    this._onScrollTopCallback?.();
   }
 
   private _handleScrollNearBottom(): void {
-    if (this._renderEnd < this._messages.length) {
+    // As above, but the latch stays set until the reader is seen outside the
+    // margin: when a fling has overshot the bottom edge, WebKit shows (and
+    // reports) the new tail for a frame before it applies the write in
+    // _extendWindowDown, and that must not count as another arrival.
+    while (this._renderEnd < this._messages.length) {
       this._extendWindowDown();
-    } else if (this._inContextView) {
-      this._onScrollBottomCallback?.();
+      if (this._distanceFromBottom >= this._el.clientHeight) return;
     }
+    if (this._inContextView) this._onScrollBottomCallback?.();
   }
 
   /** Render an additional chunk of older messages from the buffer at the top of

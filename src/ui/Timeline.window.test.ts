@@ -327,4 +327,69 @@ describe("Timeline rendered window (#167)", () => {
       expect(timeline.getMessageElementById("m640")!.classList.contains("message--selected")).toBe(true);
     });
   });
+
+  describe("when it grows", () => {
+    it("adds buffered rows a viewport before either edge", () => {
+      timeline.setMessages(msgs(0, 1000));
+      settle();
+      scrollTo(750 + VIEWPORT / ROW + 1);
+      expect(range()).toEqual([750, 1000]);
+      scrollTo(750 + VIEWPORT / ROW - 1);
+      expect(range()).toEqual([700, 1000]);
+
+      settle(); // trimmed to m700–m949
+      const [, end] = range();
+      expect(end).toBeLessThan(1000);
+      scrollTo(end - (2 * VIEWPORT) / ROW - 1);
+      expect(range()[1]).toBe(end);
+      scrollTo(end - (2 * VIEWPORT) / ROW + 1);
+      expect(range()[1]).toBe(Math.min(1000, end + 50));
+    });
+
+    it("goes on adding older rows when a fling crosses a whole chunk between events", () => {
+      timeline.setMessages(msgs(0, 1000));
+      settle();
+      for (const start of [700, 650, 600]) {
+        scrollTo(ids()[0] + 1);
+        expect(range()[0]).toBe(start);
+      }
+    });
+
+    it("fetches only when the buffer cannot fill the margin", () => {
+      const onTop = vi.fn();
+      timeline.onScrollToTop(onTop);
+      timeline.setMessages(msgs(0, 260));
+      settle();
+      scrollTo(11); // m10 is the first rendered; ten more rows are not a viewport
+      expect(range()).toEqual([0, 260]);
+      expect(onTop).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores the frame in which WebKit shows the new tail after an overshoot", () => {
+      timeline.setMessages(msgs(0, 1000));
+      settle();
+      for (let i = 0; i < 4; i++) scrollTo(ids()[0] + 1);
+      settle();
+      const [, end] = range();
+      expect(end).toBeLessThanOrEqual(850);
+
+      const arrive = () => {
+        scrollTop = 30; // rubber-banding past the edge
+        scroller.dispatchEvent(new Event("scroll"));
+      };
+      arrive();
+      expect(range()[1]).toBe(end + 50);
+      const written = scrollTop;
+      // One frame at the new tail, then back to where the write put it.
+      scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+      expect(range()[1]).toBe(end + 50);
+      scrollTop = written;
+      scroller.dispatchEvent(new Event("scroll"));
+      expect(range()[1]).toBe(end + 50);
+      // Arriving again counts.
+      arrive();
+      expect(range()[1]).toBe(end + 100);
+    });
+  });
 });
