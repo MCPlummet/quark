@@ -113,6 +113,13 @@ describe("Timeline sender names (#167)", () => {
     expect(avatar(timeline).isEqualNode(avatar(fresh))).toBe(true);
   });
 
+  it("accepts a display name that is only an @", () => {
+    timeline.setMessages([makeMsg()]);
+    timeline.updateSenderNames(new Map([["@alice:x", "@"]]));
+    expect(groupNames()).toEqual(["@"]);
+    expect(texts(".message-group__avatar-fallback")).toEqual(["@"]);
+  });
+
   it("keeps grouping by user ID when a message carries no senderId", () => {
     timeline.setMessages([makeMsg({ senderId: undefined })]);
     timeline.updateSenderNames(NAMES);
