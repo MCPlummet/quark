@@ -201,7 +201,8 @@ function senderColor(sender: string): string {
 
 function buildFallbackAvatar(sender: string): HTMLElement {
   const color = senderColor(sender);
-  const initial = (sender.startsWith("@") ? sender[1] : sender[0]).toUpperCase();
+  // A display name can be just "@", which leaves nothing after the sigil.
+  const initial = (sender.replace(/^@/, "")[0] ?? "@").toUpperCase();
   const el = document.createElement("span");
   el.className = "message-group__avatar-fallback";
   el.textContent = initial;
