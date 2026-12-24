@@ -507,7 +507,10 @@ export function replyPreviewFor(
     const parent = list?.find((ev) => ev.event_id === parentId && !ev.is_edit);
     if (parent) return replyPreviewFromEvent(parent, list);
   }
-  return _replyPreviewCache.get(parentId) ?? { eventId: parentId, senderName: "", body: "", state: "loading" };
+  const cached = _replyPreviewCache.get(parentId);
+  if (!cached) return { eventId: parentId, senderName: "", body: "", state: "loading" };
+  // Fetched before the room's members arrived, it still holds the raw user ID.
+  return { ...cached, senderName: resolveDisplayName(cached.senderName) };
 }
 
 /** Map a Matrix `msgtype` to the renderer's message kind. */

@@ -483,11 +483,7 @@ export async function selectRoom(
     if (AppState.get("currentRoomId") === roomId) {
       // Accurate member count now available — update header in-place
       roomHeader.setMemberCount(members.length);
-      for (const m of members) {
-        if (m.display_name) {
-          timeline.updateSenderName(m.user_id, m.display_name);
-        }
-      }
+      timeline.updateSenderNames(_displayNamesOf(members));
       refreshTypingIndicator();
 
       // Populate the member list sidebar
@@ -1596,6 +1592,13 @@ async function _doRefreshRooms(): Promise<void> {
   }
 }
 
+/** Display names by user ID, for the members that have one. */
+function _displayNamesOf(members: readonly RoomMember[]): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const m of members) if (m.display_name) names.set(m.user_id, m.display_name);
+  return names;
+}
+
 /**
  * Refresh the member list for the current room (e.g. after a sync event),
  * including the sender names already drawn in its timeline.
@@ -1611,10 +1614,10 @@ export async function loadRoomMembers(roomId: string): Promise<void> {
     for (const m of members) {
       if (m.display_name) {
         _memberDisplayName.set(m.user_id, m.display_name);
-        timeline.updateSenderName(m.user_id, m.display_name);
       }
       if (m.avatar_url) _memberAvatarMxc.set(m.user_id, m.avatar_url);
     }
+    timeline.updateSenderNames(_displayNamesOf(members));
     _putRoomMembers(roomId, members);
     memberList.setMembers(members.map(roomMemberToEntry));
     _downloadMemberAvatars(members, timeline);

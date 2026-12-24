@@ -496,6 +496,19 @@ export function playVideoInline(
   video.play?.().catch(() => { /* autoplay blocked by platform policy; user can press play */ });
 }
 
+/** Show `senderName` on a built reply banner. A raw user ID displays as its
+ *  local part and is kept whole in `data-reply-sender`, so the display name can
+ *  replace it once known. */
+function setReplySender(reply: HTMLElement, senderName: string): void {
+  const isUserId = senderName.startsWith("@");
+  const label = reply.querySelector(".reply-preview__sender");
+  if (label) label.textContent = isUserId ? senderName.slice(1).split(":")[0] : senderName;
+  if (isUserId) reply.dataset.replySender = senderName;
+  else delete reply.dataset.replySender;
+  const body = reply.querySelector(".reply-preview__body")?.textContent ?? "";
+  reply.setAttribute("aria-label", `Reply to ${senderName}: ${body}`);
+}
+
 /**
  * Build the banner shown above a reply. Clicking it (or Enter/Space) bubbles
  * `quark:jump-to-message` up to the Timeline.
@@ -516,10 +529,7 @@ export function buildReplyPreview(replyTo: ReplyPreviewData): HTMLElement {
     replyTo.state === "loading" ? REPLY_LOADING_TEXT
     : replyTo.state === "unavailable" ? REPLY_UNAVAILABLE_TEXT
     : replyTo.body;
-  reply.setAttribute(
-    "aria-label",
-    replyTo.senderName ? `Reply to ${replyTo.senderName}: ${bodyText}` : `Reply: ${bodyText}`,
-  );
+  reply.setAttribute("aria-label", `Reply: ${bodyText}`);
   reply.title = "Jump to original message";
 
   // Reply icon — clicking jumps to the original
@@ -532,11 +542,6 @@ export function buildReplyPreview(replyTo: ReplyPreviewData): HTMLElement {
   if (replyTo.senderName) {
     const sender = document.createElement("span");
     sender.className = "reply-preview__sender";
-    // Strip @user:server.org → just the local part for display
-    const localPart = replyTo.senderName.startsWith("@")
-      ? replyTo.senderName.slice(1).split(":")[0]
-      : replyTo.senderName;
-    sender.textContent = localPart;
     reply.appendChild(sender);
   }
 
@@ -544,6 +549,7 @@ export function buildReplyPreview(replyTo: ReplyPreviewData): HTMLElement {
   body.className = "reply-preview__body";
   body.textContent = bodyText;
   reply.appendChild(body);
+  if (replyTo.senderName) setReplySender(reply, replyTo.senderName);
 
   // Click / Enter → bubble a jump event up to the Timeline element
   const jump = () => {
@@ -2076,13 +2082,15 @@ export class Timeline {
         isGroupable(msg)
       ) {
         const innerGroup = lastWrapper.querySelector<HTMLElement>(".message-group");
-        const groupSender = innerGroup?.querySelector(".message-group__sender");
-        if (groupSender && groupSender.textContent === msg.senderName && !msg.replyTo) {
+        // Compared by Matrix user ID, like appendMessage and groupMessages: the
+        // label shows a per-room name, which `msg.senderName` may not match.
+        const groupSender = (lastWrapper as HTMLElement).dataset.sender;
+        if (innerGroup && groupSender === (msg.senderId ?? msg.senderName) && !msg.replyTo) {
           const el = buildMessageElement(msg);
           const msgHeader = el.querySelector(".message__header");
           if (msgHeader) (msgHeader as HTMLElement).style.display = "none";
           el.style.opacity = "0";
-          innerGroup!.appendChild(el);
+          innerGroup.appendChild(el);
           this._lastHiddenEl = el;
           this._settleTailAppend(oldScrollHeight, true);
           return;
@@ -2141,22 +2149,50 @@ export class Timeline {
     }
   }
 
-  /**
-   * Replace fallback avatars for a sender with a real image.
-   * Called after an avatar thumbnail has been downloaded.
-   */
-  /** Update display name text for all message groups from a given sender ID in place. */
+  /** Update one sender's display name in place. See {@link updateSenderNames}. */
   updateSenderName(senderId: string, displayName: string): void {
-    const wrappers = this._listEl.querySelectorAll<HTMLElement>(`[data-sender="${CSS.escape(senderId)}"]`);
-    for (const wrapper of wrappers) {
-      const nameEl = wrapper.querySelector<HTMLElement>(".message-group__sender");
-      if (nameEl) nameEl.textContent = displayName;
+    this.updateSenderNames(new Map([[senderId, displayName]]));
+  }
+
+  /**
+   * Update display names in place, keyed by Matrix user ID: group labels, and
+   * reply previews still showing the raw ID.
+   *
+   * Writes the buffer as well as the DOM, for the reason `updateSenderAvatar`
+   * does: a room renders before its members arrive, so the buffer holds raw IDs
+   * and every windowed re-render would bring them back (#167). Takes the whole
+   * member list at once so that a big room costs one pass over the messages,
+   * not one per member.
+   */
+  updateSenderNames(names: ReadonlyMap<string, string>): void {
+    if (names.size === 0) return;
+    for (const m of this._messages) {
+      const key = m.senderId ?? m.senderName;
+      const name = names.get(key);
+      if (name !== undefined && name !== m.senderName) {
+        // Without a senderId the old name was the grouping key (and the
+        // group's `data-sender`), so keep it as the ID.
+        m.senderId = key;
+        m.senderName = name;
+      }
+      const replyName = m.replyTo && names.get(m.replyTo.senderName);
+      // Copied, not mutated: the app layer's preview cache shares the object.
+      if (m.replyTo && replyName !== undefined) m.replyTo = { ...m.replyTo, senderName: replyName };
     }
-    // Also update reply preview sender labels that reference this user
-    const localPart = senderId.startsWith("@") ? senderId.slice(1).split(":")[0] : senderId;
-    const displayLocalPart = displayName.startsWith("@") ? displayName.slice(1).split(":")[0] : displayName;
-    for (const el of this._listEl.querySelectorAll<HTMLElement>(".reply-preview__sender")) {
-      if (el.textContent === localPart) el.textContent = displayLocalPart;
+
+    for (const wrapper of this._listEl.querySelectorAll<HTMLElement>(".message-group-wrapper")) {
+      const name = names.get(wrapper.dataset.sender ?? "");
+      const nameEl = wrapper.querySelector<HTMLElement>(".message-group__sender");
+      if (name === undefined || !nameEl || nameEl.textContent === name) continue;
+      nameEl.textContent = name;
+      // The fallback's letter and color derive from the name.
+      const avatar = buildFallbackAvatar(name);
+      avatar.title = "View profile";
+      wrapper.querySelector(".message-group__avatar-fallback")?.replaceWith(avatar);
+    }
+    for (const reply of this._listEl.querySelectorAll<HTMLElement>(".reply-preview[data-reply-sender]")) {
+      const name = names.get(reply.dataset.replySender!);
+      if (name !== undefined) setReplySender(reply, name);
     }
   }
 
