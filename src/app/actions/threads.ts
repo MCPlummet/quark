@@ -28,6 +28,7 @@ import {
   _downloadInlineEmoji,
 } from "./context.js";
 import { armReply, armedReply, disarmReply, refreshComposeBanner, setThreadSnippet } from "./compose_target.js";
+import { isUndecryptable, nothingDecrypted, roomKeysMark, roomKeysSince } from "../room_keys.js";
 import type { ReplyPreviewData } from "../../ui/ReplyPreview.js";
 
 /** Class on `.quark-layout` while a thread is open: dims everything but the
@@ -163,6 +164,7 @@ export async function openThread(eventId: string, opts: { focusEventId?: string 
   refreshComposeBanner();
   restoreUnsentReply(eventId);
 
+  const keysMark = roomKeysMark();
   let loaded: ThreadTimeline;
   try {
     loaded = await getThreadTimeline(roomId, eventId);
@@ -182,7 +184,9 @@ export async function openThread(eventId: string, opts: { focusEventId?: string 
   // The room's copy stays the header when there is one: the backend's has no
   // edits applied and no reactions, and swapping it in put an edited root back
   // to its first wording.
-  let root = rootEvent ?? events.find((e) => e.event_id === eventId);
+  // Unless the room's could not be decrypted when it was loaded.
+  const loadedRoot = events.find((e) => e.event_id === eventId);
+  let root = rootEvent && !(loadedRoot && isUndecryptable(rootEvent)) ? rootEvent : loadedRoot;
   const replies = events.filter((e) => e.event_id !== eventId && !e.is_edit);
   if (!root) {
     // The backend could not read it with the replies: try once more alone.
@@ -214,6 +218,73 @@ export async function openThread(eventId: string, opts: { focusEventId?: string 
   // Custom emoji render with their mxc:// parked in data-mxc until resolved.
   _downloadInlineEmoji(threadView);
   if (opts.focusEventId) threadView.scrollToMessage(opts.focusEventId);
+  if (roomKeysSince(keysMark, roomId)) void refreshOpenThreadForKeys();
+}
+
+/** The thread root a key refresh is running for, or null. */
+let _keyRefreshFor: string | null = null;
+
+/**
+ * Read the open thread again after its room received keys, and redraw in place
+ * the messages they decrypted. The panel holds its own copy of the thread, and
+ * opening a thread that is already open does not load it again, so without this
+ * a reply stayed undecryptable until the thread was closed (#203).
+ */
+export async function refreshOpenThreadForKeys(): Promise<void> {
+  const roomId = AppState.get("currentRoomId");
+  const rootId = AppState.get("threadRootEventId");
+  if (!roomId || !rootId || _keyRefreshFor === rootId) return;
+  const stillOpen = () => AppState.get("threadRootEventId") === rootId && AppState.get("currentRoomId") === roomId;
+
+  _keyRefreshFor = rootId;
+  try {
+    let keysMark: number;
+    do {
+      if (!_threadEvents.some(isUndecryptable)) return;
+      keysMark = roomKeysMark();
+      const { events } = await getThreadTimeline(roomId, rootId);
+      if (!stillOpen()) return;
+      _applyDecryptedToThread(events);
+    } while (roomKeysSince(keysMark, roomId));
+  } catch {
+    // Non-fatal: the panel keeps what it shows, and the next keys try again.
+    // (The backend has already retried a network failure a few times.)
+  } finally {
+    if (_keyRefreshFor === rootId) _keyRefreshFor = null;
+  }
+}
+
+/** Put the events of `fetched` that the open thread holds undecryptable, and
+ *  that are readable now, in their place. */
+function _applyDecryptedToThread(fetched: readonly TimelineEvent[]): void {
+  if (nothingDecrypted(_threadEvents, fetched)) return;
+  const { threadView } = getComponents();
+  const readable = new Map(fetched.filter((e) => !isUndecryptable(e)).map((e) => [e.event_id, e]));
+  const decrypted: TimelineEvent[] = [];
+  const edits: TimelineEvent[] = [];
+  _threadEvents = _threadEvents.flatMap((held) => {
+    const now = isUndecryptable(held) ? readable.get(held.event_id) : undefined;
+    if (!now) return [held];
+    // An edit looks like a message until it is decrypted; then it has no row.
+    (now.is_edit ? edits : decrypted).push(now);
+    return now.is_edit ? [] : [now];
+  });
+
+  for (const e of edits) {
+    threadView.removeMessage(e.event_id);
+    if (e.relates_to_event_id) applyEditToOpenThread(e.relates_to_event_id, e.body, e.formatted_body ?? undefined);
+  }
+  for (const e of decrypted) {
+    threadView.replaceMessage(timelineEventToThreadMessage(e, _threadEvents, AppState.get("currentTimeline")));
+    if (e.event_id === AppState.get("threadRootEventId")) {
+      setThreadSnippet(rootSnippet(e));
+      refreshComposeBanner();
+    }
+  }
+  _downloadMessageImages(decrypted, {
+    updateMessageMedia: (id: string, url: string) => threadView.updateMessageMedia(id, url),
+  });
+  _downloadInlineEmoji(threadView);
 }
 
 /**

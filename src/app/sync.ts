@@ -3,7 +3,7 @@
 import { AppState } from "./state.js";
 import type { AppComponents } from "../ui/App.js";
 import type { TimelineEvent, IncomingVerificationRequest, VerificationUpdate, VerificationStatus } from "../ipc/types.js";
-import { refreshRooms, selectRoom, resolveDisplayName, applyIncomingReaction, handleIncomingVerificationRequest, handleVerificationUpdate, handleOwnTrustChanged, catchUpPendingVerificationRequests, ensureSenderAvatarDownloaded, applyIncomingRedaction, isInContextView, reloadCurrentRoomTimeline, refreshPinnedMessagesIfOpen, homeViewHandlePresence, recordLiveEvent, renderLiveEvent } from "./actions.js";
+import { refreshRooms, selectRoom, resolveDisplayName, applyIncomingReaction, handleIncomingVerificationRequest, handleVerificationUpdate, handleOwnTrustChanged, catchUpPendingVerificationRequests, ensureSenderAvatarDownloaded, applyIncomingRedaction, isInContextView, handleRoomKeysReceived, homeViewHandlePresence, recordLiveEvent, renderLiveEvent } from "./actions.js";
 import { showToast } from "../ui/NotificationToast.js";
 import { handleIncomingMessage } from "./notifications.js";
 import { recordTyping, setupTypingIndicator, clearTypingState } from "./typing.js";
@@ -366,8 +366,8 @@ export async function startSync(components: AppComponents): Promise<() => void> 
   );
 
   // ── quark://sync/room_keys ────────────────────────────────────────────────
-  // New room keys arrived (e.g. after verification). If we're showing one of the
-  // affected rooms, reload it so stale "unable to decrypt" events re-decrypt.
+  // New room keys arrived (e.g. after verification): whatever shows a message of
+  // the affected rooms as "unable to decrypt" reads it again.
   const unlistenRoomKeys = await tauriListen<RoomKeysReceivedPayload>(
     "quark://sync/room_keys",
     (payload) => {
@@ -376,13 +376,7 @@ export async function startSync(components: AppComponents): Promise<() => void> 
       // itself" without a relaunch), so refresh the list, debounced.
       _scheduleRoomListRefresh();
 
-      const currentRoom = AppState.get("currentRoomId");
-      if (currentRoom && payload.room_ids.includes(currentRoom)) {
-        void reloadCurrentRoomTimeline();
-        // The pinned dialog, if open, holds its own (possibly UTD) snapshot —
-        // refresh it too so newly-decryptable pins update in place.
-        void refreshPinnedMessagesIfOpen();
-      }
+      handleRoomKeysReceived(payload.room_ids);
     }
   );
 

@@ -23,12 +23,15 @@ import {
   _mediaToBlobUrl,
   resolveUserStatus,
 } from "./context.js";
+import { roomKeysMark, roomKeysSince } from "../room_keys.js";
 import { selectRoom, selectSpace } from "./rooms.js";
 import { pickAndUploadAvatar } from "./profile.js";
 
 
 let _handlersWired = false;
 let _refreshTimer: ReturnType<typeof setTimeout> | null = null;
+/** Rooms whose bubble says "🔒 encrypted": what new room keys can change. */
+const _undecryptableRooms = new Set<string>();
 
 export function isHomeViewActive(): boolean {
   return AppState.get("homeViewActive");
@@ -152,6 +155,7 @@ async function loadHomeFloaters(): Promise<void> {
   const limit = await getAppConfig()
     .then((cfg) => cfg.home.dm_limit)
     .catch(() => DEFAULT_APP_CONFIG.home.dm_limit);
+  const keysMark = roomKeysMark();
   let dms: HomeDmInfo[];
   try {
     dms = await getHomeData(limit);
@@ -162,6 +166,9 @@ async function loadHomeFloaters(): Promise<void> {
   if (!AppState.get("homeViewActive")) return;
 
   homeView.setFloaters(dms.map((dm) => dmToFloater(dm, ownUserId)));
+  _undecryptableRooms.clear();
+  for (const dm of dms) if (dm.last_is_utd) _undecryptableRooms.add(dm.room_id);
+  if ([..._undecryptableRooms].some((id) => roomKeysSince(keysMark, id))) scheduleHomeReload();
 
   // Resolve missing avatars in the background; paint as they arrive.
   for (const dm of dms) {
@@ -226,15 +233,27 @@ export function homeViewHandleMessage(roomId: string, event: TimelineEvent): voi
       );
       const fromPartner = !!event.sender && event.sender !== ownUserId;
       homeView.updateBubble(roomId, snippet, event.timestamp, fromPartner);
+      _undecryptableRooms.delete(roomId);
     }
     return;
   }
   // Off-canvas room got a message — debounce a reload to re-rank the top-N.
+  scheduleHomeReload();
+}
+
+function scheduleHomeReload(): void {
   if (_refreshTimer) clearTimeout(_refreshTimer);
   _refreshTimer = setTimeout(() => {
     _refreshTimer = null;
     void loadHomeFloaters();
   }, 400);
+}
+
+/** Room keys arrived while the Home view is showing: reload it if one of the
+ *  rooms has a bubble that could not be decrypted. */
+export function homeViewHandleRoomKeys(roomIds: readonly string[]): void {
+  if (!AppState.get("homeViewActive")) return;
+  if (roomIds.some((id) => _undecryptableRooms.has(id))) scheduleHomeReload();
 }
 
 /** Live presence (state + status message) while the Home view is showing. */
