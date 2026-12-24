@@ -281,6 +281,19 @@ describe("keys that arrive for the open room", () => {
     expect(row("$1")).toContain("text of $1");
   });
 
+  it("bring a waiting retry forward", async () => {
+    open.mockResolvedValueOnce(page(utd("$1")));
+    await selectRoom(A);
+    vi.useFakeTimers();
+    open.mockRejectedValueOnce(new Error("offline"));
+    open.mockResolvedValue(page(ev("$1")));
+    keysFor(A);
+    await flush();
+    keysFor(A); // no time has passed
+    await flush();
+    expect(row("$1")).toContain("text of $1");
+  });
+
   it("stop being retried once the user has left the room", async () => {
     open.mockResolvedValueOnce(page(utd("$1")));
     await selectRoom(A);

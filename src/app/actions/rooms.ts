@@ -1042,8 +1042,8 @@ let _retryKeyReloadNow: (() => void) | null = null;
  * One reload at a time: keys come in bursts, and of two overlapping reloads the
  * one that read its page first could land last and put placeholders back that
  * the other had replaced. Keys that arrive while a reload is running make it
- * run once more after it. A failed fetch is retried for as long as the room
- * stays open. (#203)
+ * run once more after it. A failed fetch is tried again a few times while the
+ * room stays open. (#203)
  */
 export async function refreshTimelineForKeys(): Promise<void> {
   const roomId = AppState.get("currentRoomId");
@@ -1068,14 +1068,13 @@ export async function refreshTimelineForKeys(): Promise<void> {
       }
       const delay = KEY_RELOAD_RETRY_MS[failures++];
       if (delay === undefined) return;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, delay);
-        _retryKeyReloadNow = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-      });
-      _retryKeyReloadNow = null;
+      let wake!: () => void;
+      const woken = new Promise<void>((resolve) => { wake = resolve; });
+      const timer = setTimeout(wake, delay);
+      _retryKeyReloadNow = wake;
+      await woken;
+      clearTimeout(timer);
+      if (_retryKeyReloadNow === wake) _retryKeyReloadNow = null;
     }
   } finally {
     if (_keyReloadFor === open) _keyReloadFor = null;
