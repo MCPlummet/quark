@@ -10,6 +10,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Timeline, type MessageData } from "./Timeline";
+// Vite's `?raw` loader; `src/vite-env.d.ts` types it.
+import BASE_CSS from "../style/base.css?raw";
 
 const ROW = 20;
 const VIEWPORT = 400;
@@ -391,5 +393,34 @@ describe("Timeline rendered window (#167)", () => {
       arrive();
       expect(range()[1]).toBe(end + 100);
     });
+  });
+});
+
+describe("Avatar layer (#167)", () => {
+  it("paints above every other part of a row but the action bar", () => {
+    // Below any of them, WebKit composites that part of every row on its own.
+    const style = document.createElement("style");
+    style.textContent = BASE_CSS;
+    document.head.appendChild(style);
+    const host = document.createElement("div");
+    host.innerHTML = `
+      <div class="message-group-wrapper">
+        <span class="message-group__avatar-fallback"></span><img class="message-group__avatar">
+        <div class="message-group">
+          <div class="message-group__header"></div>
+          <div class="message"><div class="reaction-bar"></div><div class="read-receipts"></div></div>
+          <div class="message"><div class="reaction-bar"></div></div>
+        </div>
+      </div>`;
+    document.body.appendChild(host);
+    const z = (el: Element) => Number(getComputedStyle(el).zIndex) || 0;
+    const parts = [...host.querySelectorAll(".message-group__header, .reaction-bar, .read-receipts")].map(z);
+    for (const sel of [".message-group__avatar", ".message-group__avatar-fallback"]) {
+      const avatar = host.querySelector(sel)!;
+      expect(getComputedStyle(avatar).position).toBe("sticky");
+      expect(z(avatar)).toBeGreaterThan(Math.max(...parts));
+    }
+    host.remove();
+    style.remove();
   });
 });
