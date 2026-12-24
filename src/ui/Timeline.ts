@@ -18,7 +18,7 @@ import { UserListCard, buildUserAvatar, type UserResolvers } from "./UserListCar
 // Blob URLs are more memory-efficient than data: URIs — the binary data is held
 // as typed arrays rather than being embedded inline in the DOM as a base64 string.
 
-const _activeBlobUrls: string[] = [];
+const _activeBlobUrls = new Set<string>();
 
 /**
  * Convert a base64+mime media download to a blob object URL.
@@ -30,14 +30,22 @@ function createBlobUrl(data_base64: string, mime_type: string): string {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   const blob = new Blob([bytes], { type: mime_type });
   const url = URL.createObjectURL(blob);
-  _activeBlobUrls.push(url);
+  _activeBlobUrls.add(url);
   return url;
 }
 
 /** Revoke all tracked blob URLs and clear the registry. */
 function revokeActiveBlobUrls(): void {
   for (const url of _activeBlobUrls) URL.revokeObjectURL(url);
-  _activeBlobUrls.length = 0;
+  _activeBlobUrls.clear();
+}
+
+/** Remove part of the list from the DOM, along with the blob URLs it showed. */
+function dropElement(el: Element): void {
+  for (const img of el.querySelectorAll<HTMLImageElement>('img[src^="blob:"]')) {
+    if (_activeBlobUrls.delete(img.src)) URL.revokeObjectURL(img.src);
+  }
+  el.remove();
 }
 
 /** A message menu asked for, on the timeline or in a thread panel. */
@@ -841,8 +849,7 @@ function buildMessageGroup(msgs: MessageData[]): HTMLElement {
 
   const ts = document.createElement("span");
   ts.className = "message-group__timestamp";
-  ts.textContent = formatTimestamp(first.timestamp);
-  ts.setAttribute("title", formatFullTimestamp(first.timestamp));
+  stampGroup(ts, first.timestamp);
   label.appendChild(ts);
 
   group.appendChild(label);
@@ -886,6 +893,19 @@ function buildMessageGroup(msgs: MessageData[]): HTMLElement {
   wrapper.appendChild(group);
 
   return wrapper;
+}
+
+/** Put the time of a group's first message on its label. */
+function stampGroup(el: HTMLElement, isoString: string): void {
+  el.textContent = formatTimestamp(isoString);
+  el.setAttribute("title", formatFullTimestamp(isoString));
+}
+
+/** The message rows in one entry of the list: a group's, an ungrouped message
+ *  itself, or none for a separator. */
+function rowsIn(entry: Element): HTMLElement[] {
+  if (entry instanceof HTMLElement && entry.dataset.messageId !== undefined) return [entry];
+  return [...entry.querySelectorAll<HTMLElement>("[data-message-id]")];
 }
 
 /** Check whether a message can be grouped (non-system text-like message). */
@@ -949,6 +969,10 @@ export class Timeline {
   private static readonly MAX_RENDERED = 250;
   /** How many messages to render or cull when extending/shrinking the window. */
   private static readonly RENDER_CHUNK = 50;
+  /** A cull waits for this long without a scroll event… */
+  private static readonly CULL_QUIET_MS = 120;
+  /** …and then for this many frames without one. */
+  private static readonly CULL_QUIET_FRAMES = 4;
 
   /** Non-scrolling wrapper; `getElement()` returns this. Holds the scroller
    *  (`_el`) plus the viewport-pinned overlays (loading indicator, jump button). */
@@ -1003,6 +1027,8 @@ export class Timeline {
   private _scrollAnimCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   /** Debounce handle for the deferred window cull (runs at scroll-settle). */
   private _cullTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Handle for the frames counted after `_cullTimer`, before the cull runs. */
+  private _cullFrame: number | null = null;
   /** Handle for the next local-midnight re-label of the time separators (#40). */
   private _dayRolloverTimer: ReturnType<typeof setTimeout> | null = null;
   /** Observes the message list while pinned to the live tail so late content
@@ -1096,6 +1122,8 @@ export class Timeline {
     // window from the in-memory buffer happens first — only when the buffer
     // edge is reached does a server fetch get requested.
     this._el.addEventListener("scroll", () => {
+      // Still moving: a pending cull waits until the scroll goes quiet.
+      if (this._cullPending) this._scheduleCull();
       // An open user-list card is position:fixed, so keep it on its anchor.
       // Not closed on every scroll: the reconcile pass keeps an unchanged
       // cluster (and its card) across appends, and an append can scroll.
@@ -1674,23 +1702,15 @@ export class Timeline {
     if (this._selectedIndex >= 0) {
       this._selectedIndex += msgs.length;
     }
+    const atBufferStart = this._renderStart === 0;
     this._renderStart += msgs.length;
     this._renderEnd += msgs.length;
-    // Extend the window backward so the freshly-prepended messages are visible.
-    this._renderStart = Math.max(0, this._renderStart - msgs.length);
+    // The window left the start of the buffer while this page was loading (its
+    // top was trimmed, or a jump moved it). Rendered here, the page would sit
+    // right above rows it isn't next to; scrolling up reaches it in order.
+    if (!atBufferStart) return;
 
-    // Insert new DOM nodes at the top without clearing existing content.
-    const fragment = this._buildGroupedFragment(msgs);
-    // Check for a time gap at the junction between prepended and existing messages
-    const lastPrepended = msgs[msgs.length - 1];
-    const firstExisting = this._messages[msgs.length];
-    if (lastPrepended && firstExisting && firstExisting.timestamp && lastPrepended.timestamp) {
-      const gap = new Date(firstExisting.timestamp).getTime() - new Date(lastPrepended.timestamp).getTime();
-      if (gap > TIME_SEPARATOR_GAP_MS) {
-        fragment.appendChild(buildTimeSeparator(firstExisting.timestamp));
-      }
-    }
-    this._listEl.insertBefore(fragment, this._listEl.firstChild);
+    this._insertOlder(0);
 
     // Prepending means the user is reading history, not following the tail —
     // disengage stick. scrollTop is unchanged (column-reverse held it), so the
@@ -1717,14 +1737,16 @@ export class Timeline {
    *  viewport — they keep scrolling down to reach it. */
   appendMessages(msgs: MessageData[]): void {
     if (msgs.length === 0) return;
+    const atBufferEnd = this._renderEnd === this._messages.length;
     this._messages = [...this._messages, ...msgs];
     this._noteCountedReplies(msgs);
     this._scheduleReceiptRender();
     this._announceUnresolvedReplies(msgs);
-    this._renderEnd = this._messages.length;
+    // As in prependMessages: rows between the window and this page come first.
+    if (!atBufferEnd) return;
 
     const oldScrollHeight = this._el.scrollHeight;
-    this._listEl.appendChild(this._buildGroupedFragment(msgs));
+    this._insertNewer(this._messages.length);
 
     // DOWN direction: content was appended at the bottom. Under `column-reverse`
     // the browser anchors the bottom, so without compensation the viewport would
@@ -1760,10 +1782,7 @@ export class Timeline {
       this._listEl.style.transform = "";
     }
     // Cancel a pending deferred cull so it can't fire against the new list.
-    if (this._cullTimer !== null) {
-      clearTimeout(this._cullTimer);
-      this._cullTimer = null;
-    }
+    this._cancelCull();
     // Reset selection so _selectedIndex can't be out-of-range for the new message list.
     // Without this, navigating after a room switch can get stuck because _selectedIndex
     // still holds an index from the previous room's (longer) message list, making
@@ -2015,12 +2034,16 @@ export class Timeline {
    * clone arrives and this method reveals it at that moment.
    */
   appendMessageHidden(msg: MessageData): void {
+    const atBufferEnd = this._renderEnd === this._messages.length;
     this._messages.push(msg);
     this._scheduleReceiptRender();
     this._announceUnresolvedReplies([msg]);
-    // Send-time append always extends the rendered window to include the new
-    // message — the user is presumably looking at the compose box, which is
-    // anchored to the live tail.
+    if (!atBufferEnd) {
+      // As in appendMessage: the reader is far up in history and stays there, and
+      // rendered now the message would follow a hole. Scrolling down reaches it.
+      this._lastHiddenEl = null;
+      return;
+    }
     this._renderEnd = this._messages.length;
     const oldScrollHeight = this._el.scrollHeight;
 
@@ -2874,19 +2897,19 @@ export class Timeline {
     }
     this._listEl.appendChild(fragment);
 
-    // Restore selected highlight on the rendered element if still in window.
-    if (this._selectedIndex >= this._renderStart && this._selectedIndex < this._renderEnd) {
-      const el = this._getMessageElement(this._selectedIndex);
-      if (el) {
-        el.classList.add("message--selected");
-        const group = el.closest<HTMLElement>(".message-group");
-        if (group) group.classList.add("message-group--selected");
-      }
-    }
+    this._paintSelection();
 
     // The rebuild above wiped every receipt cluster, and the full-render paths
     // (setMessages, cull, ensureInWindow) all come through here.
     this._scheduleReceiptRender();
+  }
+
+  /** Put the selected highlight back on the selected row, if it is rendered. */
+  private _paintSelection(): void {
+    if (this._selectedIndex < this._renderStart || this._selectedIndex >= this._renderEnd) return;
+    const el = this._getMessageElement(this._selectedIndex);
+    el?.classList.add("message--selected");
+    el?.closest(".message-group")?.classList.add("message-group--selected");
   }
 
   private _scrollToBottom(): void {
@@ -2911,9 +2934,8 @@ export class Timeline {
   }
 
   /** Build a DocumentFragment of grouped message DOM for `msgs`. Shared by
-   *  prepend/append/extend; grouping is computed over the given slice only, so a
-   *  group split across a chunk boundary may show an extra sender header at the
-   *  seam (same long-standing behaviour as prependMessages). */
+   *  prepend/append/extend; grouping is computed over the given slice only, and
+   *  `_joinAt` then mends the seam with the rows already on screen. */
   private _buildGroupedFragment(msgs: MessageData[]): DocumentFragment {
     const groups = groupMessages(msgs);
     const fragment = document.createDocumentFragment();
@@ -2929,6 +2951,55 @@ export class Timeline {
       }
     }
     return fragment;
+  }
+
+  /** Render the buffer from `newStart` up to the window's top edge, above it. */
+  private _insertOlder(newStart: number): void {
+    const seam = this._renderStart;
+    this._renderStart = newStart;
+    const fragment = this._buildGroupedFragment(this._messages.slice(newStart, seam));
+    this._listEl.insertBefore(fragment, this._listEl.firstChild);
+    this._joinAt(seam, "newer");
+    this._paintSelection();
+  }
+
+  /** Render the buffer from the window's bottom edge up to `newEnd`, below it. */
+  private _insertNewer(newEnd: number): void {
+    const seam = this._renderEnd;
+    this._renderEnd = newEnd;
+    this._listEl.appendChild(this._buildGroupedFragment(this._messages.slice(seam, newEnd)));
+    this._joinAt(seam, "older");
+    this._paintSelection();
+  }
+
+  /** Slices are grouped on their own, so where two meet (just before buffer
+   *  index `seam`) do what `groupMessages` does within one: a separator over a
+   *  long gap, or a single box for one sender's run. `keep` is the box that was
+   *  already on screen; the new rows move into it. */
+  private _joinAt(seam: number, keep: "older" | "newer"): void {
+    const older = this._messages[seam - 1];
+    const newer = this._messages[seam];
+    if (!older || !newer) return;
+    const olderBox = this.getMessageElementById(older.id)?.closest<HTMLElement>(".message-group");
+    const newerRow = this.getMessageElementById(newer.id);
+    if (!newerRow) return;
+    const entries = groupMessages([older, newer]);
+    if (entries.length === 1) {
+      const newerBox = newerRow.closest<HTMLElement>(".message-group");
+      if (!olderBox || !newerBox || olderBox === newerBox) return;
+      if (keep === "older") {
+        olderBox.append(...rowsIn(newerBox));
+      } else {
+        newerRow.before(...rowsIn(olderBox));
+        // The label carries the time of the run's first message.
+        newerBox.querySelector(".message-group__header")
+          ?.replaceWith(olderBox.querySelector(".message-group__header")!);
+      }
+      (keep === "older" ? newerBox : olderBox).closest(".message-group-wrapper")?.remove();
+    } else if (entries.length === 3) {
+      const top = newerRow.closest(".message-group-wrapper") ?? newerRow;
+      this._listEl.insertBefore(buildTimeSeparator(newer.timestamp), top);
+    }
   }
 
   /** First message element visible from the top of the viewport, with its offset
@@ -2983,9 +3054,7 @@ export class Timeline {
   private _extendWindowUp(): void {
     const newStart = Math.max(0, this._renderStart - Timeline.RENDER_CHUNK);
     if (newStart === this._renderStart) return;
-    const added = this._messages.slice(newStart, this._renderStart);
-    this._renderStart = newStart;
-    this._listEl.insertBefore(this._buildGroupedFragment(added), this._listEl.firstChild);
+    this._insertOlder(newStart);
     // Newly-rendered older messages may be a receipt target.
     this._scheduleReceiptRender();
     this._scheduleCull();
@@ -2994,16 +3063,15 @@ export class Timeline {
   /** Render an additional chunk of newer messages at the bottom of the DOM. This
    *  is the DOWN direction: under `column-reverse` appending at the bottom would
    *  make the viewport follow the new tail, so we compensate scrollTop by the
-   *  added height to keep the reading position fixed (the rare, agreed-upon write
-   *  — only happens in context-view forward scrolling). The over-cap trim is
-   *  deferred to settle. */
+   *  added height to keep the reading position fixed. A fling survives it: rows
+   *  added below leave the distance from the top alone, which is what WebKit's
+   *  deceleration counts from (see _scheduleCull). The over-cap trim is deferred
+   *  to settle. */
   private _extendWindowDown(): void {
     const newEnd = Math.min(this._messages.length, this._renderEnd + Timeline.RENDER_CHUNK);
     if (newEnd === this._renderEnd) return;
-    const added = this._messages.slice(this._renderEnd, newEnd);
-    this._renderEnd = newEnd;
     const oldH = this._el.scrollHeight;
-    this._listEl.appendChild(this._buildGroupedFragment(added));
+    this._insertNewer(newEnd);
     this._el.scrollTop -= this._el.scrollHeight - oldH;
     this._prevScrollTop = this._el.scrollTop;
     // Newly-rendered newer messages may be a receipt target. Clusters are
@@ -3015,50 +3083,114 @@ export class Timeline {
 
   /** Trim the rendered window back to MAX_RENDERED once the scroll has settled.
    *
-   *  Culling removes DOM nodes; trimming the *bottom* (newest rendered, the side
-   *  that grows when paging history up) needs a scrollTop write to stay anchored
-   *  under `column-reverse`, which WebKit momentum would clobber mid-fling. So we
-   *  never cull during an active fling — the window may briefly exceed the cap,
-   *  which is pure DOM-size housekeeping, not correctness. A debounced timer runs
-   *  the trim only after scrolling goes quiet (no scroll event for ~120ms). */
+   *  Trimming the *bottom* (the end left behind when paging history up) needs a
+   *  scrollTop write to stay anchored under `column-reverse`. If WebKit is
+   *  decelerating a fling, it applies that write and on the next frame carries on
+   *  along its own course, which on iOS is counted from the top of the content.
+   *  Removing rows below the reader leaves that course right. Changing the height
+   *  above them in the same commit does not: a cull that re-rendered a window
+   *  re-centered on the reader threw them up by the height it had added there,
+   *  and near enough to the new top to extend, cull and jump again (#167). So:
+   *
+   *  - _cullWindow only removes rows, and at one end per pass.
+   *  - It still waits for the scroll to go quiet, because the write is a frame or
+   *    more behind the fling, and media settling above can share its commit.
+   *    Until then the window may exceed the cap, which is DOM-size housekeeping,
+   *    not correctness.
+   *
+   *  Quiet is no scroll event for CULL_QUIET_MS and then for CULL_QUIET_FRAMES
+   *  frames. The time alone is not enough: scroll events come with frames, and
+   *  while the page is busy a fling can cover thousands of pixels without one. */
   private _scheduleCull(): void {
-    if (typeof setTimeout === "undefined") return;
-    if (this._cullTimer !== null) clearTimeout(this._cullTimer);
+    this._cancelCull();
     this._cullTimer = setTimeout(() => {
       this._cullTimer = null;
-      this._cullWindow();
-    }, 120);
+      this._cullAfterFrames(Timeline.CULL_QUIET_FRAMES);
+    }, Timeline.CULL_QUIET_MS);
   }
 
-  /** Trim the window to MAX_RENDERED, centered on the message at the top of the
-   *  viewport, re-rendering once and re-anchoring on that pivot. Runs only at
-   *  settle (see _scheduleCull), so the scrollTop restore is safe from momentum. */
+  private _cullAfterFrames(frames: number): void {
+    // A hidden page draws no frames, and nobody is scrolling it.
+    if (frames > 0 && !document.hidden) {
+      this._cullFrame = requestAnimationFrame(() => {
+        this._cullFrame = null;
+        this._cullAfterFrames(frames - 1);
+      });
+    } else {
+      this._cullWindow();
+    }
+  }
+
+  private get _cullPending(): boolean {
+    return this._cullTimer !== null || this._cullFrame !== null;
+  }
+
+  private _cancelCull(): void {
+    if (this._cullTimer !== null) clearTimeout(this._cullTimer);
+    if (this._cullFrame !== null) cancelAnimationFrame(this._cullFrame);
+    this._cullTimer = null;
+    this._cullFrame = null;
+  }
+
+  /** Trim the window toward MAX_RENDERED, keeping it centered on the message at
+   *  the top of the viewport. Rows are only ever removed, never re-rendered, and
+   *  from one end per pass; the other end follows in the next. See
+   *  _scheduleCull for why. */
   private _cullWindow(): void {
-    if (this._renderEnd - this._renderStart <= Timeline.MAX_RENDERED) return;
+    const over = this._renderEnd - this._renderStart - Timeline.MAX_RENDERED;
+    if (over <= 0) return;
     // Anchor on the message currently at the top of the viewport so its on-screen
-    // position is preserved across the rebuild.
+    // position is preserved across the trim.
     const pivot = this._firstVisibleMessage();
     const pivotIdx = pivot ? this._messages.findIndex((m) => m.id === pivot.id) : -1;
-
-    const half = Math.floor(Timeline.MAX_RENDERED / 2);
     const center = pivotIdx >= 0 ? pivotIdx : this._renderStart;
-    let newStart = Math.max(0, center - half);
-    let newEnd = Math.min(this._messages.length, newStart + Timeline.MAX_RENDERED);
-    newStart = Math.max(0, newEnd - Timeline.MAX_RENDERED);
-    if (newStart === this._renderStart && newEnd === this._renderEnd) return;
+    const half = Math.floor(Timeline.MAX_RENDERED / 2);
 
-    this._renderStart = newStart;
-    this._renderEnd = newEnd;
-    this._renderAll();
-
-    // Re-anchor: nudge scrollTop so the pivot returns to its previous on-screen
-    // offset. Safe to write — we're idle (this only runs at settle).
-    if (pivot) {
-      const after = this._viewportTopOf(pivot.id);
-      if (after !== null) {
+    const below = Math.min(over, this._renderEnd - (center + half));
+    if (below > 0) {
+      this._trimRows("bottom", below);
+      // Re-anchor: the reader is now that much nearer the bottom.
+      const after = pivot && this._viewportTopOf(pivot.id);
+      if (pivot && after !== null) {
         this._el.scrollTop += after - pivot.top;
         this._prevScrollTop = this._el.scrollTop;
       }
+      if (below < over) this._scheduleCull();
+    } else {
+      // The top needs no scrollTop write: `column-reverse` holds the bottom.
+      this._trimRows("top", over);
+    }
+    // Receipts on a trimmed row move to one still on screen.
+    this._scheduleReceiptRender();
+  }
+
+  /** Remove the outermost `count` rows at one end of the window, with any box
+   *  they empty and any separator left at the edge. */
+  private _trimRows(edge: "top" | "bottom", count: number): void {
+    const top = edge === "top";
+    const dropped = top
+      ? this._messages.slice(this._renderStart, this._renderStart + count)
+      : this._messages.slice(this._renderEnd - count, this._renderEnd);
+    if (top) this._renderStart += count;
+    else this._renderEnd -= count;
+
+    const ids = new Set(dropped.map((m) => m.id));
+    let entry = top ? this._listEl.firstElementChild : this._listEl.lastElementChild;
+    while (entry) {
+      const next = top ? entry.nextElementSibling : entry.previousElementSibling;
+      const rows = rowsIn(entry);
+      const gone = rows.filter((row) => ids.has(row.dataset.messageId!));
+      if (gone.length < rows.length) {
+        gone.forEach(dropElement);
+        const label = entry.querySelector<HTMLElement>(".message-group__timestamp");
+        if (top && gone.length > 0 && label) stampGroup(label, this._messages[this._renderStart].timestamp);
+        if (!entry.querySelector(".message--selected")) {
+          entry.querySelector(".message-group--selected")?.classList.remove("message-group--selected");
+        }
+        break;
+      }
+      dropElement(entry);
+      entry = next;
     }
   }
 
