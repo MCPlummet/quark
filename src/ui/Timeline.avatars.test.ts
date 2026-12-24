@@ -11,10 +11,11 @@ import { DEFAULT_APP_CONFIG } from "../ipc/app_config.js";
 // fallback and `updateSenderAvatar` swaps in the image once the download lands.
 // That swap used to patch only the DOM, while every windowed re-render rebuilds
 // groups from the `MessageData` buffer via `buildMessageGroup`. The buffer still
-// said "no avatar", so the picture reverted to a letter. The re-render that bites
-// is `_cullWindow`, debounced ~120ms after a scroll settles and scheduled by
-// `prependMessages` itself — i.e. it fires exactly when the user pages back
-// through history, which is what the report describes.
+// said "no avatar", so the picture reverted to a letter. The re-render that bit
+// was `_cullWindow`, scheduled by `prependMessages` itself — exactly when the user
+// pages back through history, which is what the report describes. The cull only
+// removes rows since #167; rows still come back from the buffer when the window
+// moves, on a jump or a scroll.
 
 function makeMsg(over: Partial<MessageData> = {}): MessageData {
   return {
@@ -76,13 +77,13 @@ describe("Timeline sender avatars (#55)", () => {
 
   it("keeps avatars through the cull that a history prepend schedules", () => {
     vi.useFakeTimers();
-    timeline.setMessages(manyMsgs(400));
+    timeline.setMessages(manyMsgs(250));
     timeline.updateSenderAvatar("@alice:x", AVATAR);
     const before = avatarSrcs(timeline).length;
     expect(before).toBeGreaterThan(0);
 
     // Paging back one page pushes the window over MAX_RENDERED and arms the
-    // debounced cull, which re-renders the whole window from the buffer.
+    // debounced cull.
     timeline.prependMessages([
       makeMsg({ id: "older", timestamp: "2024-01-01T11:00:00Z" }),
     ]);
@@ -95,6 +96,15 @@ describe("Timeline sender avatars (#55)", () => {
     // Bob never had an avatar downloaded, so his groups legitimately keep the
     // fallback — the fix must not paint Alice's picture onto everyone.
     expect(fallbackCount(timeline)).toBeGreaterThan(0);
+  });
+
+  it("keeps avatars when a jump re-renders the window from the buffer", () => {
+    timeline.setMessages(manyMsgs(400));
+    timeline.updateSenderAvatar("@alice:x", AVATAR);
+    timeline.scrollToMessage("e0");
+    expect(timeline.getMessageElementById("e0")).not.toBeNull();
+    expect(avatarSrcs(timeline).length).toBeGreaterThan(0);
+    expect(avatarSrcs(timeline).every((src) => src === AVATAR)).toBe(true);
   });
 
   it("only writes the avatar back onto that sender's messages", () => {

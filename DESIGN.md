@@ -919,6 +919,27 @@ finger-sized targets. The old status bar's encryption indicator was dropped:
 nothing ever set it, so it always read "not encrypted" (the room header
 carries the real one).
 
+### Timeline window
+
+`Timeline` (`src/ui/Timeline.ts`) holds every message loaded for the room and
+renders a window of them: about 250 rows, more while the view is moving. The
+scroller is `flex-direction: column-reverse`, so `scrollTop` is 0 at the live
+tail and negative above it, and the browser holds the reader's place when
+content is added or grows above them.
+
+- **Growing.** Near either end, rows come from memory (50 at a time); with none
+  left above, the next page is fetched.
+- **Trimming.** When the scroll has gone quiet — 120 ms and then four drawn
+  frames without a scroll event — rows are removed until 250 are left around the
+  reader. A trim never renders anything and works on one end per pass. Both
+  matter to WebKit, which carries a fling on across a `scrollTop` write along a
+  course counted from the top of the content: a trim that also added rows above
+  threw the reader several screens up, over and over (#167).
+- **Slices.** Each addition is grouped on its own and then joined to what it
+  meets, so a sender's run or a 30-minute gap looks the same wherever a slice
+  ended. A page that arrives when the window is no longer at that end of memory
+  waits there instead of rendering out of order.
+
 ### Threads
 
 A thread opens **in the timeline, at its root**: the room parts there — the
