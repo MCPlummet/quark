@@ -927,8 +927,9 @@ scroller is `flex-direction: column-reverse`, so `scrollTop` is 0 at the live
 tail and negative above it, and the browser holds the reader's place when
 content is added or grows above them.
 
-- **Growing.** Near either end, rows come from memory (50 at a time); with none
-  left above, the next page is fetched.
+- **Growing.** One viewport before either end, rows come from memory (50 at a
+  time); with none left above, the next page is fetched. Sooner than the edge
+  itself: a fling that reaches it stops there.
 - **Trimming.** When the scroll has gone quiet — 120 ms and then four drawn
   frames without a scroll event — rows are removed until 250 are left around the
   reader. A trim never renders anything and works on one end per pass. Both
