@@ -217,8 +217,9 @@ pub struct SyncRedactionUpdate {
     pub redacted_event_id: String,
 }
 
-/// Emitted when new room keys arrive, listing the affected rooms so the
-/// frontend can re-decrypt/refresh any it is displaying.
+/// Emitted when new room keys arrive, listing the affected rooms (all of them
+/// if the SDK lost count, see `matrix::room_keys`) so the frontend can refresh
+/// any it is displaying.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomKeysReceived {
     pub room_ids: Vec<String>,

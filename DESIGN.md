@@ -1816,7 +1816,7 @@ The tab strip never scrolls horizontally; long option text is constrained within
 - **Remove session** — delete another device; requires password re-authentication (UIAA).
 - **Verify another user** — enter a `@user:server` Matrix ID to initiate SAS emoji verification with that user's device.
 - **Reset cross-signing** — regenerates cross-signing keys; requires password re-authentication (UIAA).
-- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported, and neither is entering a recovery key. A device gets the backup key only from another of the user's sessions, which sends it after a successful self-verification. From then on, a message that arrives through `/sync` and won't decrypt has its room key fetched from the backup (`BackupDownloadStrategy::AfterDecryptionFailure` in `matrix::client::client_builder`). History loaded through `room.messages()` doesn't: that needs Quark to call `Backups::download_room_key` itself.
+- **Key backup status** — read-only line showing whether backup is enabled and whether a backup exists on the server (`Backup: enabled/disabled · on server: yes/no`). Enabling or restoring key backup from the settings UI is not yet supported, and neither is entering a recovery key. A device gets the backup key only from another of the user's sessions, which sends it after a successful self-verification. From then on, a message that won't decrypt has its room key fetched from the backup (`BackupDownloadStrategy::AfterDecryptionFailure` in `matrix::client::client_builder`), whether it arrived through `/sync` or was read from history (`room.messages()` decrypts through the same SDK call). See *Late room keys* under Matrix Feature Support for a key the backup does not have yet.
 - **Prompt to verify on startup** — toggle (moved here from General).
 - **Log out** — ends the current session and returns to the login screen.
 
@@ -1836,6 +1836,19 @@ Shows the running app version, a "Quark on GitHub" link (opens like any other li
       classic v3 loop (`sync`, `sync_once` and `sync_with_callback` are all still there), so adopting sliding sync is
       separate work: it reshapes the sync loop, the persisted sync token, the push wake path and the room list.
 - [x] E2EE: Megolm via Vodozemac, cross-signing, key backup (SSSS)
+  - **Late room keys.** A key can arrive after the message it decrypts (`matrix/room_keys.rs`,
+    `app/actions/room_keys.ts`). `quark://sync/room_keys` names the rooms that received keys, or every
+    joined room if the SDK's key stream dropped updates. Keys are announced once, so everything that keeps
+    its own copy of a message handles them: the timeline, an open thread, the banner of a reply whose
+    original isn't loaded, the pinned-messages dialog and the Home canvas. Each reads again only if it is
+    showing something undecryptable, and redraws only if that changed something. Whoever fetches messages
+    checks afterwards whether keys came while the page was on its way; the timeline's reloads run one at a
+    time and retry a failed fetch after 2 s, 10 s, 30 s and 2 min while the room stays open. Going back to a
+    room compares its cached rows with the fresh page by what is undecryptable, not only by event.
+  - The SDK asks the key backup once per undecryptable message, 100 ms after it, and then backs off from
+    that key in memory for one minute, doubling up to a day. The user's other session often uploads the key
+    a few seconds later, so for a synced message Quark asks again after 15 s, then 1, 5 and 30 min after
+    each failure, one request at a time and for at most 200 keys at once, until the key arrives.
 - [x] Device verification: SAS emoji (to-device; QR is not built — matrix-sdk's `qrcode` feature is off,
       so requests are accepted advertising `m.sas.v1` only)
   - Each flow is driven by a backend watcher (`matrix/verification.rs`) on the SDK's request/SAS state
@@ -3141,6 +3154,7 @@ quark/
 │   │   │   ├── stickers.rs   # Sticker pack handling & sending
 │   │   │   ├── media.rs      # Authenticated media, cache
 │   │   │   ├── crypto.rs     # E2EE status, cross-signing, key backup
+│   │   │   ├── room_keys.rs  # Room keys that arrive late: announce, ask the backup again
 │   │   │   ├── verification.rs # SAS verification flow lifecycle (watchers, registry)
 │   │   │   └── spaces.rs     # Space hierarchy
 │   │   ├── gif/              # GIF search integration

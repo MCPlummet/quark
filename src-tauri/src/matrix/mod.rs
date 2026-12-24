@@ -8,6 +8,7 @@ pub mod media;
 pub mod packs;
 pub mod reactions;
 pub mod relations;
+pub mod room_keys;
 pub mod room_list_watch;
 pub mod rooms;
 pub mod room_views;

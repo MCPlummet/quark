@@ -164,11 +164,12 @@ pub(crate) fn client_builder() -> matrix_sdk::ClientBuilder {
     // invitee's devices, and a failure at any step cancels the invite; joining
     // after an invite would also accept a bundle from the inviter.
     //
-    // A synced message that won't decrypt has its room key fetched from the
+    // A message that won't decrypt has its room key fetched from the
     // server-side key backup, once this device holds the backup key (sent to
     // it by another of the user's sessions after verification). The SDK's
-    // default downloads nothing. This covers `/sync` only: history Quark loads
-    // through `room.messages()` never reaches the SDK's handler for it.
+    // default downloads nothing. It asks once per message that fails, synced or
+    // read from history, and backs off for a minute and more from a key the
+    // backup hasn't got; `matrix::room_keys` asks again for a synced message.
     let encryption = matrix_sdk::encryption::EncryptionSettings {
         backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::AfterDecryptionFailure,
         ..Default::default()
@@ -547,45 +548,6 @@ pub fn sync_filter() -> FilterDefinition {
     filter
 }
 
-/// Start a background sync task. Returns immediately; sync runs in background.
-///
-/// If a sync loop is already running (tracked via `SyncState`), it is aborted
-/// before spawning a new one — this prevents duplicate loops that would flood
-/// the homeserver with concurrent E2EE key uploads.
-///
-/// If an `app_handle` is provided, sync event handlers are registered before
-/// the sync loop starts so the frontend receives push notifications for new
-/// messages, typing indicators, and other sync events.
-/// Listen for newly-received room keys (e.g. after verification or key-backup
-/// restore) and forward the affected room IDs to the frontend so it can retry
-/// decryption of any room it's showing. The base event cache doesn't re-decrypt
-/// stored events when keys arrive, so this is what makes a displayed room
-/// refresh from `🔒 unable to decrypt` to plaintext without a manual re-open.
-fn spawn_room_key_listener(client: Client, app_handle: tauri::AppHandle) {
-    use futures_util::StreamExt;
-    tokio::spawn(async move {
-        let Some(mut stream) = client.encryption().room_keys_received_stream().await else {
-            warn!("room_keys_received_stream unavailable (no olm machine)");
-            return;
-        };
-        while let Some(update) = stream.next().await {
-            let Ok(infos) = update else { continue }; // lagged broadcast — skip
-            let mut room_ids: Vec<String> = infos.into_iter().map(|i| i.room_id.to_string()).collect();
-            room_ids.sort();
-            room_ids.dedup();
-            if room_ids.is_empty() {
-                continue;
-            }
-            if let Err(e) = app_handle.emit(
-                crate::events::EVENT_ROOM_KEYS,
-                crate::events::RoomKeysReceived { room_ids },
-            ) {
-                error!("Failed to emit {}: {}", crate::events::EVENT_ROOM_KEYS, e);
-            }
-        }
-    });
-}
-
 /// The right to sync on this process's Matrix client.
 ///
 /// `JoinHandle::abort` only *requests* cancellation: the aborted task is
@@ -611,6 +573,15 @@ pub async fn take_sync_turn() -> tokio::sync::MutexGuard<'static, ()> {
     SYNC_TURN.lock().await
 }
 
+/// Start a background sync task. Returns immediately; sync runs in background.
+///
+/// If a sync loop is already running (tracked via `SyncState`), it is aborted
+/// before spawning a new one — this prevents duplicate loops that would flood
+/// the homeserver with concurrent E2EE key uploads.
+///
+/// If an `app_handle` is provided, sync event handlers are registered before
+/// the sync loop starts so the frontend receives push notifications for new
+/// messages, typing indicators, and other sync events.
 pub async fn start_sync(
     client: Client,
     app_handle: Option<tauri::AppHandle>,
@@ -670,7 +641,7 @@ fn spawn_sync_loop(
         if !*registered {
             info!("Registering sync event handlers");
             crate::events::setup_sync_event_handlers(&client, handle);
-            spawn_room_key_listener(client.clone(), handle.clone());
+            crate::matrix::room_keys::watch(&client, handle.clone());
             *registered = true;
         } else {
             warn!("Skipping event handler registration — already registered on this client");
