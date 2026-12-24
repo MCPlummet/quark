@@ -940,6 +940,10 @@ content is added or grows above them.
   meets, so a sender's run or a 30-minute gap looks the same wherever a slice
   ended. A page that arrives when the window is no longer at that end of memory
   waits there instead of rendering out of order.
+- **Layers.** Group avatars are `position: sticky`, which WebKit composites, along
+  with any positioned part of a row painted above them. Avatars therefore sit
+  above those parts (`z-index`); without that, frame rate on iOS fell with every
+  page loaded (#167).
 
 ### Threads
 
