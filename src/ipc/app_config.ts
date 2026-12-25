@@ -85,6 +85,9 @@ export interface LinksConfig {
   /** Browser command for opening links; empty means the system default. The
    *  URL is appended, or replaces `%u`. Ignored on iOS and Android. */
   browser: string;
+  /** The command `set browser=` in quarkrc names, when it has that line. Wins
+   *  over `browser`. The backend reports it; sending it back changes nothing. */
+  rc_browser?: string;
 }
 
 /** A browser found on this machine, offered as a preset for `links.browser`. */

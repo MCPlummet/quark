@@ -414,17 +414,7 @@ pub fn run() {
             // Now that we know the directory, load persisted configs and
             // replace the placeholder default values we stashed in managed
             // state at builder time.
-            let mut loaded_app =
-                config::app_config::load_app_config_from(&config::app_config::config_path_in(&config_dir));
-            // `set browser=` is applied here, from the file on disk, and not with
-            // the frontend's other `set` options: it names a program to run, so
-            // the webview doesn't get to set it (see `commands::set_link_browser`).
-            if let Some(browser) = std::fs::read_to_string(config_dir.join("quarkrc"))
-                .ok()
-                .and_then(|rc| config::quarkrc::parse_quarkrc(&rc).set_string("browser"))
-            {
-                loaded_app.links.browser = browser;
-            }
+            let loaded_app = config::app_config::load_app_config_in(&config_dir);
             let loaded_notif = notifications::load_notification_config_from(&config_dir);
             if let Some(cfg_state) = app.try_state::<Mutex<config::app_config::AppConfig>>() {
                 if let Ok(mut g) = cfg_state.lock() { *g = loaded_app.clone(); }

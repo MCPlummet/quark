@@ -2990,11 +2990,14 @@ browser = ""                  # command that opens links; "" = the system defaul
                               # URL comes from a message, and that shell would run
                               # it. Applies to http(s) links only — mailto: and
                               # magnet: go to the OS handler. Ignored on iOS/Android.
-                              # Also: `set browser=…` in quarkrc (single quotes
-                              # there: a double one after a space starts a comment),
-                              # and Settings → General → Link, which offers only the
-                              # browsers it finds. Quark runs this command, so the
-                              # webview can't set any other (`set_link_browser`).
+                              # Also: Settings → General → Link, which offers only
+                              # the browsers it finds. Quark runs this command, so
+                              # the webview can't set any other (`set_link_browser`).
+                              # `set browser=…` in quarkrc (single quotes there: a
+                              # double one after a space starts a comment) wins over
+                              # this for as long as the line is there. Unlike other
+                              # `set` options it is never written to this file;
+                              # Settings shows it, locked.
 
 [user_colors]                 # see User colors
 name = true                   # color the sender's name

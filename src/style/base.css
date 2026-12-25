@@ -5383,6 +5383,11 @@ body.quark-mobile .settings-dialog__field-status {
   background-size: 8px 5px;
 }
 
+.settings-dialog__select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .settings-dialog__select option {
   background: var(--bg);
   color: var(--fg);

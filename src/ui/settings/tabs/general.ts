@@ -153,7 +153,7 @@ export const generalTab: SettingsTab = {
     const onLinkChange = (browser: string): void => { linkBrowser = browser; };
     let linkEl: HTMLElement | null = null;
     if (!ctx.isMobile) {
-      linkEl = linkSection(controls, browsers, linkBrowser, onLinkChange);
+      linkEl = linkSection(controls, browsers, linkBrowser, onLinkChange, cfg.links.rc_browser);
       section.appendChild(linkEl);
     }
 
@@ -254,26 +254,36 @@ export const generalTab: SettingsTab = {
  * comes only from config.toml or quarkrc, because Quark runs it and the webview
  * must not choose what runs. One stored there is listed as it is, so opening
  * Settings doesn't lose it.
+ *
+ * `rcBrowser` is the command quarkrc's `set browser=` names, if it has that
+ * line. It wins over anything saved here, so it is shown and the select is
+ * locked: a pick would have no effect.
  */
 export function linkSection(
   controls: SettingsControls,
   browsers: BrowserChoice[],
   current: string,
   onChange: (browser: string) => void,
+  rcBrowser?: string,
 ): HTMLElement {
   const wrap = document.createElement("div");
   wrap.appendChild(controls.sectionTitle("Link"));
+  const shown = rcBrowser ?? current;
 
   const options: [string, string][] = [
     ["", "System default browser"],
     ...browsers.map((b): [string, string] => [b.command, b.name]),
   ];
-  if (!options.some(([command]) => command === current)) options.push([current, `Custom: ${current}`]);
-  wrap.appendChild(controls.selectRow("Open links in", current, options, onChange));
+  if (!options.some(([command]) => command === shown)) options.push([shown, `Custom: ${shown}`]);
+  const row = controls.selectRow("Open links in", shown, options, onChange);
+  row.querySelector("select")!.disabled = rcBrowser !== undefined;
+  wrap.appendChild(row);
 
   const hint = document.createElement("div");
   hint.className = "settings-dialog__hint";
-  hint.textContent = "For any other command, set browser under [links] in config.toml.";
+  hint.textContent = rcBrowser !== undefined
+    ? "Set by the \"set browser=\" line in quarkrc. Remove it and restart Quark to choose here."
+    : "For any other command, set browser under [links] in config.toml.";
   wrap.appendChild(hint);
   return wrap;
 }

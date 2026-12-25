@@ -175,6 +175,30 @@ describe("General → Link", () => {
     expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
   });
 
+  // quarkrc wins over what is saved here, so a pick would do nothing (#200).
+  it("shows the browser quarkrc sets, locked, and saves nothing over the stored one", async () => {
+    ipc.config!.links = { browser: "firefox", rc_browser: "chromium" };
+    const content = await render();
+    const sel = browserSelect(content);
+    expect(sel.selectedOptions[0].textContent).toBe("Chromium");
+    expect(sel.disabled).toBe(true);
+    expect(content.textContent).toContain("Set by the \"set browser=\" line in quarkrc");
+    await save(content);
+    expect(ipc.setAppConfig).toHaveBeenCalled();
+    expect(ipc.setLinkBrowser).not.toHaveBeenCalled();
+  });
+
+  it("shows the system default when quarkrc asks for it", async () => {
+    ipc.config!.links = { browser: "firefox", rc_browser: "" };
+    const sel = browserSelect(await render());
+    expect(sel.selectedOptions[0].textContent).toBe("System default browser");
+    expect(sel.disabled).toBe(true);
+  });
+
+  it("leaves the select open without a quarkrc line", async () => {
+    expect(browserSelect(await render()).disabled).toBe(false);
+  });
+
   it("offers no way to type a command", async () => {
     const content = await render();
     expect(content.querySelector("input[type=text]")).toBeNull();
