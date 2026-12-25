@@ -70,6 +70,43 @@ pub struct SyncConfig {
     /// Number of messages to load initially per room.
     #[serde(default = "default_timeline_limit")]
     pub timeline_limit: u32,
+    /// Which sync protocol the client speaks (see [`SyncMode`]).
+    #[serde(default, deserialize_with = "de_sync_mode")]
+    pub mode: SyncMode,
+}
+
+/// Which sync protocol to use against the homeserver.
+///   - `auto`    — Sliding Sync (MSC4186) when the homeserver advertises it in
+///                 `/versions`, classic `/v3/sync` otherwise.
+///   - `sliding` — Sliding Sync whether or not it is advertised, for a server
+///                 that serves it without saying so.
+///   - `classic` — always the classic `/v3/sync` long-poll.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Auto,
+    Sliding,
+    Classic,
+}
+
+/// Deserialize a sync mode, falling back to `auto` for a value this build does
+/// not know — a typo in `config.toml` must not reset every other setting (see
+/// `de_gif_provider`).
+fn de_sync_mode<'de, D>(deserializer: D) -> Result<SyncMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(match raw.as_str() {
+        "auto" => SyncMode::Auto,
+        "sliding" => SyncMode::Sliding,
+        "classic" => SyncMode::Classic,
+        other => {
+            tracing::warn!("Unknown sync mode '{other}' in config.toml; falling back to auto");
+            SyncMode::Auto
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -287,7 +324,7 @@ impl Default for GeneralConfig {
 
 impl Default for SyncConfig {
     fn default() -> Self {
-        Self { timeline_limit: default_timeline_limit() }
+        Self { timeline_limit: default_timeline_limit(), mode: SyncMode::default() }
     }
 }
 
@@ -581,6 +618,30 @@ mod sync_config_tests {
     fn saved_config_no_longer_writes_sliding_sync() {
         let toml = toml::to_string_pretty(&AppConfig::default()).unwrap();
         assert!(!toml.contains("sliding_sync"), "got: {toml}");
+    }
+
+    #[test]
+    fn sync_mode_defaults_to_auto_and_round_trips() {
+        let cfg: AppConfig = toml::from_str("[sync]\ntimeline_limit = 80\n").unwrap();
+        assert_eq!(cfg.sync.mode, SyncMode::Auto);
+
+        let mut cfg = AppConfig::default();
+        cfg.sync.mode = SyncMode::Classic;
+        let written = toml::to_string_pretty(&cfg).unwrap();
+        assert!(written.contains("mode = \"classic\""), "got: {written}");
+        let back: AppConfig = toml::from_str(&written).unwrap();
+        assert_eq!(back.sync.mode, SyncMode::Classic);
+    }
+
+    #[test]
+    fn an_unknown_sync_mode_falls_back_to_auto_without_losing_the_config() {
+        let cfg: AppConfig = toml::from_str(
+            "[general]\ntheme = \"gruvbox\"\n\n[sync]\nmode = \"sideways\"\ntimeline_limit = 120\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.sync.mode, SyncMode::Auto);
+        assert_eq!(cfg.sync.timeline_limit, 120);
+        assert_eq!(cfg.general.theme, "gruvbox");
     }
 
     #[test]

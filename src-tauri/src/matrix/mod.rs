@@ -14,6 +14,7 @@ pub mod room_views;
 pub mod space_order;
 pub mod spaces;
 pub mod stickers;
+pub mod sync;
 pub mod threads;
 pub mod timeline;
 pub mod user_colors;

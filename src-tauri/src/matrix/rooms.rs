@@ -323,6 +323,19 @@ pub async fn get_home_data(
                     if let Ok(Some(member)) = room.get_member_no_sync(user_id).await {
                         avatar_url = member.avatar_url().map(|u| u.to_string());
                     }
+                    // Sliding Sync loads members lazily, so the partner's
+                    // member event is only stored once they have spoken in a
+                    // synced window. The room's heroes carry their avatar
+                    // either way.
+                    if avatar_url.is_none() {
+                        avatar_url = room
+                            .heroes()
+                            .await
+                            .into_iter()
+                            .find(|hero| hero.user_id == user_id)
+                            .and_then(|hero| hero.avatar_url)
+                            .map(|u| u.to_string());
+                    }
                 }
             }
             if avatar_url.is_none() {

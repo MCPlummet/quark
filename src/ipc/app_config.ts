@@ -32,7 +32,14 @@ export type SendKeyBehavior = "auto" | "enter" | "newline";
 
 export interface SyncConfig {
   timeline_limit: number;
+  /** Sync protocol:
+   *  - "auto":    Sliding Sync (MSC4186) where the homeserver advertises it, classic /sync otherwise.
+   *  - "sliding": Sliding Sync even if the homeserver doesn't advertise it.
+   *  - "classic": always the classic /v3/sync long-poll. */
+  mode: SyncMode;
 }
+
+export type SyncMode = "auto" | "sliding" | "classic";
 
 export interface MediaConfig {
   auto_load_images: boolean;
@@ -127,7 +134,7 @@ export interface AppConfig {
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
   general: { theme: "phosphor", notifications: true, confirm_redact: true, icon_radius: "50%", vim_mode: true, send_read_receipts: true, show_read_receipts: true, send_typing_notifications: true, prompt_session_verification: true, send_key_behavior: "auto" },
-  sync: { timeline_limit: 50 },
+  sync: { timeline_limit: 50, mode: "auto" },
   media: { auto_load_images: true, inline_video: true, max_image_width: 600, max_image_height: 400, sticker_max_size: 256, cache_size_mb: 500 },
   gif: { provider: "klipy", api_key: "", rating: "pg", cache_results: true },
   emoji: { shortcode_autocomplete: true, autocomplete_min_chars: 2 },
