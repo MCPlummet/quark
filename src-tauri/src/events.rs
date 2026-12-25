@@ -5,7 +5,7 @@
 //! via Tauri's event system.
 
 use matrix_sdk::{
-    event_handler::Ctx,
+    event_handler::{Ctx, RawEvent},
     ruma::events::{
         key::verification::request::ToDeviceKeyVerificationRequestEventContent,
         presence::PresenceEvent,
@@ -217,8 +217,9 @@ pub struct SyncRedactionUpdate {
     pub redacted_event_id: String,
 }
 
-/// Emitted when new room keys arrive, listing the affected rooms so the
-/// frontend can re-decrypt/refresh any it is displaying.
+/// Emitted when new room keys arrive, listing the affected rooms (all of them
+/// if the SDK lost count, see `matrix::room_keys`) so the frontend can refresh
+/// any it is displaying.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomKeysReceived {
     pub room_ids: Vec<String>,
@@ -341,6 +342,12 @@ fn notify_pipeline_owns(ev: &AnySyncTimelineEvent) -> bool {
                 | AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Original(_))
         )
     )
+}
+
+/// The row for a synced event that could not be decrypted, the same as the one
+/// it gets when it is read from history.
+fn undecryptable_message(raw: RawEvent) -> Option<TimelineEvent> {
+    crate::matrix::timeline::convert_raw_message_like(&Raw::from_json(raw.0))
 }
 
 /// Register matrix-sdk event handlers that push sync events to the frontend.
@@ -513,9 +520,12 @@ pub fn setup_sync_event_handlers(client: &Client, app_handle: &tauri::AppHandle)
     // (the message handler above), so this fires only for events that stay
     // undecryptable. A message we can't read yet is still a message: bump
     // recency and feed the Home bubble (rendered as an encrypted placeholder)
-    // so active E2EE rooms sort correctly while keys are missing.
+    // so active E2EE rooms sort correctly while keys are missing, and hand it to
+    // the frontend, or an open room would not show that it was sent at all until
+    // it was opened again (#203). No notification: there is nothing to say yet.
     client.add_event_handler(
         |ev: SyncMessageLikeEvent<RoomEncryptedEventContent>,
+         raw: RawEvent,
          room: Room,
          Ctx(app): Ctx<tauri::AppHandle>| async move {
             if let SyncMessageLikeEvent::Original(original_ev) = ev {
@@ -542,6 +552,16 @@ pub fn setup_sync_event_handlers(client: &Client, app_handle: &tauri::AppHandle)
                     .and_then(|s| s.get())
                 {
                     idx.forget_seeded_from_cache(&room_id);
+                }
+                if let Some(event) = undecryptable_message(raw) {
+                    let payload = SyncNewMessage { room_id: room_id.clone(), event };
+                    if let Err(e) = app.emit(EVENT_NEW_MESSAGE, &payload) {
+                        error!("Failed to emit {}: {}", EVENT_NEW_MESSAGE, e);
+                    }
+                    let unread_payload = unread_payload(room_id, room.unread_notification_counts());
+                    if let Err(e) = app.emit(EVENT_UNREAD_COUNT, &unread_payload) {
+                        error!("Failed to emit {}: {}", EVENT_UNREAD_COUNT, e);
+                    }
                 }
             }
         },
@@ -739,6 +759,7 @@ pub(crate) fn convert_room_message_event(ev: OriginalSyncRoomMessageEvent) -> Op
         media_encryption_info: parts.media_encryption_info,
         media_thumbnail_url: parts.media_thumbnail_url,
         media_thumbnail_encryption_info: parts.media_thumbnail_encryption_info,
+        encrypted_source: None,
         reactions: vec![],
     })
 }
@@ -833,8 +854,41 @@ mod tests {
             media_encryption_info: None,
             media_thumbnail_url: None,
             media_thumbnail_encryption_info: None,
+            encrypted_source: None,
             reactions: vec![],
         }
+    }
+
+    /// A message whose key is missing reaches the frontend as the placeholder
+    /// row, carrying what it takes to decrypt it once the key is here (#203).
+    #[tokio::test]
+    async fn a_live_message_without_its_key_is_shown_and_can_be_decrypted_later() {
+        use crate::matrix::test_support::{joined_rooms, own_join, RemoteSession, TestHomeserver};
+        let hs = TestHomeserver::new().await;
+        let (tx, mut rows) = tokio::sync::mpsc::unbounded_channel();
+        hs.client.add_event_handler(
+            move |_: SyncMessageLikeEvent<RoomEncryptedEventContent>, raw: RawEvent| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(undecryptable_message(raw).expect("a row"));
+                }
+            },
+        );
+
+        let room = "!live:example.org";
+        let mut alice = RemoteSession::new(room);
+        let mut body = joined_rooms(&[(room, vec![own_join()])]);
+        body["rooms"]["join"][room]["timeline"] =
+            serde_json::json!({ "events": [alice.message("$1", "@alice:example.org", 1, "hello")] });
+        hs.sync(body).await;
+        let row = rows.try_recv().expect("the message was dispatched");
+        assert_eq!((row.event_id.as_str(), row.msg_type.as_str()), ("$1", "m.room.encrypted"));
+
+        alice.deliver_key_to(&hs.client).await;
+        let sources = vec![row.encrypted_source.expect("ciphertext")];
+        let decrypted =
+            crate::matrix::timeline::decrypt_events(&hs.client, room, sources).await.expect("decrypt");
+        assert_eq!(decrypted[0].event.as_ref().expect("a message").body, "hello");
     }
 
     #[test]

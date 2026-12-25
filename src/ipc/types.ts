@@ -205,11 +205,21 @@ export interface TimelineEvent {
   media_thumbnail_url?: string | null;
   /** JSON-serialized EncryptedFile for E2EE video thumbnails. */
   media_thumbnail_encryption_info?: string | null;
+  /** On an event that could not be decrypted (`msg_type` is `m.room.encrypted`):
+   *  the event as it was received. Pass to `decryptEvents` to try again. */
+  encrypted_source?: string | null;
   reactions?: ReactionGroup[];
   /** Frontend-only: set by _applyEdits when this original event has been replaced by at least one edit. */
   was_edited?: boolean;
   /** Frontend-only: the body before any edits were applied (set by _applyEdits). */
   original_body?: string;
+}
+
+/** What an event that could not be decrypted turned out to be. */
+export interface DecryptedEvent {
+  event_id: string;
+  /** Null when it is not a message Quark draws (a poll, a call, …). */
+  event: TimelineEvent | null;
 }
 
 // ─── Search ───────────────────────────────────────────────────────────────────

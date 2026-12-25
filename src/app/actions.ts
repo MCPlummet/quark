@@ -49,7 +49,6 @@ export {
   jumpToMessage,
   resolveReplyPreview,
   jumpToLatest,
-  reloadCurrentRoomTimeline,
   appendRoomTimelineCache,
   applyCacheConfig,
   selectSpace,
@@ -67,6 +66,9 @@ export {
   applyReadReceiptVisibility,
   setOwnRoomNickname,
 } from "./actions/rooms.js";
+
+// Room keys: decrypting what is on screen again.
+export { handleRoomKeysReceived } from "./actions/room_keys.js";
 
 // Message composition & lifecycle.
 export {
@@ -105,7 +107,6 @@ export {
   openSettings,
   openRoomInfo,
   openPinnedMessages,
-  refreshPinnedMessagesIfOpen,
   openSearch,
   openRoomDirectory,
   openRoomSettings,

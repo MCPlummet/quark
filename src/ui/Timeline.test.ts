@@ -1041,3 +1041,77 @@ describe("Timeline stick-to-bottom observer", () => {
     expect(writes).toEqual([]);
   });
 });
+
+describe("replaceMessages", () => {
+  const VIEWPORT = 600;
+  const msg = (id: string, body = "short"): MessageData => ({
+    id, senderId: "@a:x", senderName: "a", timestamp: "2026-01-01T10:00:00.000Z", body, type: "text",
+  });
+  let tl: Timeline;
+  let scroller: HTMLElement;
+  let scrollTop: number;
+  const el = (id: string) => tl.getMessageElementById(id)!;
+  /** Lays the rows out as `column-reverse` does, 100 px each and 300 px for a
+   *  long body: the newest row's bottom is `-scrollTop` below the viewport's. */
+  function layOut(): void {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (!this.dataset.messageId) return new DOMRect(0, 0, 500, VIEWPORT);
+      const rows = [...scroller.querySelectorAll<HTMLElement>("[data-message-id]")];
+      const height = (r: HTMLElement) => (r.textContent!.includes("long") ? 300 : 100);
+      const below = rows.slice(rows.indexOf(this)).reduce((sum, r) => sum + height(r), 0);
+      return new DOMRect(0, VIEWPORT - scrollTop - below, 500, height(this));
+    });
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal("DOMRect", class {
+      constructor(public x: number, public y: number, public width: number, public height: number) {}
+      get top() { return this.y; }
+      get bottom() { return this.y + this.height; }
+    });
+    tl = new Timeline();
+    document.body.replaceChildren(tl.getElement());
+    tl.setMessages(Array.from({ length: 20 }, (_, i) => msg(`$${i}`)));
+    scroller = el("$0").closest<HTMLElement>(".timeline")!;
+    scrollTop = 0;
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, get: () => scrollTop, set: (v) => { scrollTop = v; } });
+    layOut();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps what is being read in place when a row below it grows", () => {
+    scrollTop = -500;
+    scroller.dispatchEvent(new Event("scroll"));
+    const top = el("$10").getBoundingClientRect().top;
+    tl.replaceMessages([msg("$14", "long")]);
+    expect(el("$14").textContent).toContain("long");
+    expect(el("$10").getBoundingClientRect().top).toBe(top);
+  });
+
+  it("does not touch the scroll position when only a row above the viewport grows", () => {
+    scrollTop = -500;
+    scroller.dispatchEvent(new Event("scroll"));
+    tl.replaceMessages([msg("$1", "long")]);
+    expect(scrollTop).toBe(-500);
+  });
+
+  it("stays at the newest message when that is where the reader is", () => {
+    tl.replaceMessages([msg("$18", "long")]);
+    expect(scrollTop).toBe(0);
+  });
+
+  it("keeps the selection, the group and the thread's reply count", () => {
+    tl.selectLast();
+    tl.countThreadReply("$19", "$reply");
+    const group = el("$19").closest(".message-group");
+    tl.replaceMessages([msg("$19", "long")]);
+    expect(tl.selectedMessageId).toBe("$19");
+    expect(el("$19").classList.contains("message--selected")).toBe(true);
+    expect(el("$19").closest(".message-group")).toBe(group);
+    expect(el("$19").querySelector<HTMLElement>(".message__header")!.style.display).toBe("none");
+    expect(el("$19").querySelector(".message__thread-indicator")).not.toBeNull();
+  });
+});

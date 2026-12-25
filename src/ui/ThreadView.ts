@@ -410,6 +410,24 @@ export class ThreadView {
     }
   }
 
+  /** Redraw one message of the thread, the root included, in its place: an
+   *  undecryptable one whose key has arrived. The rest of the list, the
+   *  selection and the scroll position are left alone. */
+  replaceMessage(msg: ThreadMessageData): void {
+    if (this._root?.id === msg.id) {
+      this.updateRoot(msg);
+      return;
+    }
+    const idx = this._messages.findIndex((m) => m.id === msg.id);
+    if (idx < 0) return;
+    this._messages[idx] = msg;
+    const row = this._buildRow(msg, false);
+    if (this.selectedMessageId === msg.id) row.classList.add("thread-view__message--selected");
+    this.getMessageEl(msg.id)?.replaceWith(row);
+    this._announceUnresolved([msg]);
+    if (this._stickToBottom) this._scrollToBottom();
+  }
+
   /** Rename a provisional row to its real event ID, and give it its actions. */
   confirmMessage(provisionalId: string, eventId: string): void {
     const idx = this._messages.findIndex((m) => m.id === provisionalId);

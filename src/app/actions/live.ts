@@ -24,6 +24,8 @@ import {
 import { appendRoomTimelineCache, bumpRoomActivity } from "./rooms.js";
 import { homeViewHandleMessage } from "./home.js";
 import { applyEditToOpenThread, openThreadEvents } from "./threads.js";
+import { decryptShownEvents } from "./room_keys.js";
+import { isUndecryptable } from "../room_keys.js";
 
 /**
  * Record a live event everywhere that tracks a room's recent history, whether
@@ -54,10 +56,9 @@ export function recordLiveEvent(roomId: string, event: TimelineEvent): void {
  * applied to its message's body, so their echoes stay suppressed. A
  * main-timeline message counts only while its row is still in the timeline.
  * A full rebuild between the send and its echo replaces the rows from a page
- * read before the send landed, and the bubble goes with them. That rebuild is
- * `reloadCurrentRoomTimeline` on a room-key burst, which the send itself sets
- * off when it starts a new megolm session. The echo is then the only copy
- * left, so it is drawn like any other live event (#143).
+ * read before the send landed (the room was opened again, say), and the bubble
+ * goes with them. The echo is then the only copy left, so it is drawn like any
+ * other live event (#143).
  */
 function isDrawnOwnEcho(event: TimelineEvent, timeline: Timeline): boolean {
   if (!consumeOwnSentEvent(event.event_id)) return false;
@@ -95,6 +96,10 @@ export function renderLiveEvent(event: TimelineEvent, timeline: Timeline, thread
   if (alreadyInState || alreadyInDom || isDrawnOwnEcho(event, timeline)) {
     return true;
   }
+
+  // Its key may have been announced while the event was on its way here, when
+  // there was nothing yet for it to decrypt.
+  if (isUndecryptable(event)) void decryptShownEvents();
 
   if (event.thread_root) {
     // Thread replies never appear in the main timeline. Route to the thread

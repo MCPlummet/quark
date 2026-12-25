@@ -1451,6 +1451,47 @@ export class Timeline {
     }
   }
 
+  /**
+   * Redraw messages in their places: undecryptable ones whose keys have
+   * arrived. The rest of the list, the rendered window, the selection and what
+   * the reader is looking at stay as they are; `setMessages` would take someone
+   * who has scrolled far up back to the newest messages.
+   */
+  replaceMessages(msgs: readonly MessageData[]): void {
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    const rows: { old: HTMLElement; msg: MessageData }[] = [];
+    for (let i = 0; i < this._messages.length; i++) {
+      const held = this._messages[i];
+      const now = byId.get(held.id);
+      if (!now) continue;
+      // The reply count is kept live here, not in the event.
+      const { isThreadRoot, threadReplyCount, threadReplyIds } = held;
+      const msg = (this._messages[i] = { ...now, isThreadRoot, threadReplyCount, threadReplyIds });
+      const old = this.getMessageElementById(msg.id);
+      if (old) rows.push({ old, msg });
+    }
+    this._announceUnresolvedReplies(msgs);
+    if (rows.length === 0) return;
+
+    // Under `column-reverse` a row that grows below the top of the viewport
+    // pushes what is being read upward, so put the first visible message back.
+    const pivot = this._scrolledUp ? this._firstVisibleMessage() : null;
+    for (const { old, msg } of rows) {
+      const el = buildMessageElement(msg);
+      const header = el.querySelector<HTMLElement>(".message__header");
+      if (header && old.closest(".message-group")) header.style.display = "none";
+      if (old.classList.contains("message--selected")) el.classList.add("message--selected");
+      old.replaceWith(el);
+    }
+    const after = pivot && this._viewportTopOf(pivot.id);
+    if (pivot && after !== null && after !== pivot.top) {
+      this._el.scrollTop += after - pivot.top;
+      this._prevScrollTop = this._el.scrollTop;
+    }
+    this._scheduleReceiptRender();
+    this._userCard.closeIfDetached();
+  }
+
   /** Register a callback fired when the "jump to latest" button is clicked. */
   onJumpToLatest(cb: () => void): void {
     this._onJumpToLatestCallback = cb;

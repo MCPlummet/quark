@@ -877,6 +877,17 @@ pub async fn get_event_context(
     crate::matrix::timeline::get_event_context(&client, &room_id, &event_id, context_size.unwrap_or(25)).await
 }
 
+/// Try undecryptable events again, now that their room has received keys.
+#[tauri::command]
+pub async fn decrypt_events(
+    state: State<'_, MatrixState>,
+    room_id: String,
+    sources: Vec<String>,
+) -> Result<Vec<crate::matrix::timeline::DecryptedEvent>, String> {
+    let client = get_client(&state)?;
+    crate::matrix::timeline::decrypt_events(&client, &room_id, sources).await
+}
+
 /// A single message by ID, for resolving an out-of-window reply target.
 #[tauri::command]
 pub async fn get_event(

@@ -33,6 +33,7 @@ import { clearRoomNotificationsIpc } from "../../ipc/notifications.js";
 import { muteRoom, unmuteRoom } from "../notifications.js";
 import { enterHomeView, exitHomeView } from "./home.js";
 import { refreshTypingIndicator } from "../typing.js";
+import { isUndecryptable, nothingDecrypted, roomKeysMark, roomKeysSince, withDecrypted, type Decrypted } from "../room_keys.js";
 
 import type { RoomMember, SpaceChild, TimelineEvent, EventContextPage } from "../../ipc/types.js";
 import type { AppConfig } from "../../ipc/app_config.js";
@@ -71,6 +72,7 @@ import {
   setMediaCacheLimit,
 } from "./context.js";
 import { closeThread, openThread, openThreadEvents } from "./threads.js";
+import { decryptShownEvents } from "./room_keys.js";
 import { refreshInvites } from "./invites.js";
 import { cancelReply, cancelEdit } from "./messages.js";
 import { openRoomSettings } from "./dialogs.js";
@@ -161,7 +163,9 @@ function _evictRoomCache(): void {
 }
 
 /** True if two event lists share the same newest event and length — i.e. the
- *  background refresh found nothing new, so a re-render would just flicker. */
+ *  background refresh found no new event. Not that a re-render would change
+ *  nothing: an event painted undecryptable may have been decrypted since
+ *  (`nothingDecrypted`). */
 function _sameTimelineHead(a: TimelineEvent[], b: TimelineEvent[]): boolean {
   if (a.length !== b.length) return false;
   if (a.length === 0) return true;
@@ -179,6 +183,13 @@ export function appendRoomTimelineCache(roomId: string, event: TimelineEvent): v
   if (entry.events.length > ROOM_TIMELINE_CACHE_CAP) {
     entry.events.splice(0, entry.events.length - ROOM_TIMELINE_CACHE_CAP);
   }
+}
+
+/** Put events that can be decrypted now into a room's cached tail, so the next
+ *  visit doesn't open on the placeholders. */
+export function updateRoomTimelineCache(roomId: string, decrypted: Decrypted): void {
+  const entry = _roomTimelineCache.get(roomId);
+  if (entry) entry.events = withDecrypted(entry.events, decrypted);
 }
 
 /** Unsent compose text per room, restored when the room is reopened (#34). */
@@ -274,6 +285,7 @@ export async function selectRoom(
   // a re-tap of the current room; closing here covers that case. (#49)
   if (isMobile()) closeDrawer();
   if (AppState.get("threadRootEventId")) closeThread();
+  _undecryptableOriginals.clear();
   // Clear per-room display name cache so stale names from the previous room
   // don't appear in reply previews before the new room's member list loads.
   _memberDisplayName.clear();
@@ -281,7 +293,6 @@ export async function selectRoom(
   paginationState.nextBatch = null;
   paginationState.reachedStart = false;
   setContextView(false);
-  paginationState.contextFocusEventId = null;
   paginationState.paginationLoading = false;
   paginationState.paginationLoadingForward = false;
   // Drop the previous room's read receipts so they can't bleed onto the new
@@ -346,11 +357,11 @@ export async function selectRoom(
 
   // Renders an event list into the timeline (thread replies excluded; edits
   // applied). Shared by the instant cache paint and the authoritative refresh.
-  const renderEvents = (events: TimelineEvent[]) => {
+  const renderEvents = (events: TimelineEvent[], renderOpts?: { preserveScroll: boolean }) => {
     const threadRootCounts = _buildThreadRootCounts(events);
     const mainEvents = _applyEdits(events).filter((e) => !e.thread_root);
     const messages = mainEvents.map((e) => timelineEventToMessage(e, events, threadRootCounts));
-    timeline.setMessages(messages);
+    timeline.setMessages(messages, renderOpts);
   };
   const registerScrollCallbacks = () => {
     // The top callback fires only when the in-memory buffer is exhausted; the
@@ -394,6 +405,12 @@ export async function selectRoom(
   // (restored from cache on a revisit; raw IDs until members load otherwise).
   refreshTypingIndicator();
 
+  // Room keys that arrive from here on may have missed the page below.
+  const keysMark = roomKeysMark();
+  const decryptIfKeysCame = () => {
+    if (isLatest() && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
+  };
+
   try {
     // Authoritative fetch — runs even when we painted from cache, to reconcile
     // anything that changed while we were away. Members come in parallel; we
@@ -425,7 +442,13 @@ export async function selectRoom(
 
     // Re-render only if the fresh fetch differs from what we painted (or we had
     // nothing cached) — an unchanged revisit keeps its scroll position, no flash.
-    if (!cachedTimeline || !_sameTimelineHead(cachedTimeline.events, events)) {
+    if (cachedTimeline && _sameTimelineHead(cachedTimeline.events, events)) {
+      // The same events, but the cache may have painted one as undecryptable
+      // whose key arrived while another room was open. Nothing draws it again
+      // otherwise: `currentTimeline` now holds it decrypted, so later keys find
+      // nothing to do (#203).
+      if (!nothingDecrypted(cachedTimeline.events, events)) renderEvents(events, { preserveScroll: true });
+    } else {
       // Pass unread count so the timeline can insert a "── new messages ──" separator
       if (roomInfo && roomInfo.unread_count > 0) {
         timeline.setUnreadCount(roomInfo.unread_count);
@@ -444,6 +467,7 @@ export async function selectRoom(
     _downloadMessageImages(events, timeline);
     void _downloadReactionEmoji(events);
     _downloadInlineEmoji(timeline);
+    decryptIfKeysCame();
 
     // Members arrive asynchronously — update display names and avatars when ready
     const members = await membersPromise;
@@ -575,6 +599,9 @@ async function loadMoreMessages(): Promise<void> {
   paginationState.paginationLoading = true;
   timeline.showLoadingMore();
 
+  const keysMark = roomKeysMark();
+  let lockedPage = false; // the page holds undecryptable events
+
   // True once the relevant path has reached the start of history.
   const atStart = () => (inCtx ? !paginationState.prevBatch : paginationState.reachedStart);
 
@@ -606,6 +633,7 @@ async function loadMoreMessages(): Promise<void> {
         continue;
       }
 
+      lockedPage = events.some(isUndecryptable);
       const existingEvents = AppState.get("currentTimeline");
       AppState.set("currentTimeline", [...events, ...existingEvents]);
 
@@ -636,6 +664,7 @@ async function loadMoreMessages(): Promise<void> {
     paginationState.paginationLoading = false;
     timeline.hideLoadingMore();
   }
+  if (lockedPage && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 }
 
 /**
@@ -651,6 +680,8 @@ async function loadMoreMessagesForward(): Promise<void> {
   if (!roomId) return;
 
   const { timeline } = getComponents();
+  const keysMark = roomKeysMark();
+  let lockedPage = false; // the page holds undecryptable events
   paginationState.paginationLoadingForward = true;
   timeline.showLoadingMore();
 
@@ -668,6 +699,7 @@ async function loadMoreMessagesForward(): Promise<void> {
         continue;
       }
 
+      lockedPage = page.events.some(isUndecryptable);
       const existingEvents = AppState.get("currentTimeline");
       AppState.set("currentTimeline", [...existingEvents, ...page.events]);
 
@@ -700,6 +732,7 @@ async function loadMoreMessagesForward(): Promise<void> {
     paginationState.paginationLoadingForward = false;
     timeline.hideLoadingMore();
   }
+  if (lockedPage && roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 }
 
 /**
@@ -725,6 +758,7 @@ export async function jumpToMessage(eventId: string): Promise<void> {
   }
 
   // Fetch context around the target event and rebuild the timeline
+  const keysMark = roomKeysMark();
   try {
     const ctx = await getEventContext(roomId, eventId, 25);
     if (roomId !== AppState.get("currentRoomId")) return;
@@ -740,8 +774,8 @@ export async function jumpToMessage(eventId: string): Promise<void> {
       showError("The original message is no longer available");
       return;
     }
-    paginationState.contextFocusEventId = eventId;
-    _renderContextPage(ctx, eventId, { scrollToFocus: true });
+    _renderContextPage(ctx, eventId);
+    if (roomKeysSince(keysMark, roomId)) void decryptShownEvents();
   } catch (err) {
     showError(`Failed to load message: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -756,6 +790,10 @@ const _replyFetchQueue: { roomId: string; eventId: string }[] = [];
  *  must not fire dozens of requests at the homeserver at once. */
 const MAX_REPLY_FETCHES = 4;
 let _replyFetchesActive = 0;
+/** Originals outside the loaded window whose banner says "unable to decrypt",
+ *  in the open room. Nothing else on screen need be undecryptable, so the
+ *  reload for new keys does not cover them. */
+const _undecryptableOriginals = new Set<string>();
 
 /**
  * Resolve the `"loading"` reply preview of every message replying to
@@ -794,15 +832,36 @@ function _pumpReplyFetches(): void {
   }
 }
 
+/** Fetch again the originals whose banner shows them as undecryptable, now that
+ *  the open room has received keys. */
+export function refreshReplyPreviewsForKeys(): void {
+  const roomId = AppState.get("currentRoomId");
+  if (!roomId) return;
+  for (const eventId of _undecryptableOriginals) {
+    if (_replyFetchesInFlight.has(eventId)) continue;
+    _replyFetchesInFlight.add(eventId);
+    _replyFetchQueue.push({ roomId, eventId });
+  }
+  _pumpReplyFetches();
+}
+
 async function _fetchReplyPreview(roomId: string, eventId: string): Promise<void> {
   const unavailable = { eventId, senderName: "", body: "", state: "unavailable" as const };
+  _undecryptableOriginals.delete(eventId);
   let preview;
   try {
-    const ev = await getEvent(roomId, eventId);
+    let ev;
+    let keysMark;
+    do {
+      keysMark = roomKeysMark();
+      ev = await getEvent(roomId, eventId);
+      // Again if keys came while it was on its way: they may be its own.
+    } while (ev && isUndecryptable(ev) && roomKeysSince(keysMark, roomId));
     preview = ev ? replyPreviewFromEvent(ev) : unavailable;
     // An undecryptable original must re-resolve once keys arrive; everything
     // else (including "not a message") is stable enough to remember.
-    if (ev?.msg_type !== "m.room.encrypted") _replyPreviewCache.set(eventId, preview);
+    if (!ev || !isUndecryptable(ev)) _replyPreviewCache.set(eventId, preview);
+    else if (AppState.get("currentRoomId") === roomId) _undecryptableOriginals.add(eventId);
   } catch {
     // Transient (offline, rate-limited) or permanent (no access) — either way
     // there is nothing to show now. Not cached, so a later render retries.
@@ -815,18 +874,10 @@ async function _fetchReplyPreview(roomId: string, eventId: string): Promise<void
 }
 
 /**
- * Render an event-context page into the timeline and set the matching
- * pagination state. Shared by `jumpToMessage` (initial jump) and
- * `reloadCurrentRoomTimeline` (re-fetch when keys arrive).
- *
- * - `scrollToFocus`: scroll to the focused event after render (initial jump).
- *   When false, scroll position is preserved (silent refresh in place).
+ * Render an event-context page into the timeline, scrolled to the focused
+ * event, and set the matching pagination state.
  */
-function _renderContextPage(
-  ctx: EventContextPage,
-  focusEventId: string,
-  opts: { scrollToFocus: boolean },
-): void {
+function _renderContextPage(ctx: EventContextPage, focusEventId: string): void {
   const { timeline } = getComponents();
 
   paginationState.prevBatch = ctx.prev_batch;
@@ -837,16 +888,12 @@ function _renderContextPage(
   const threadRootCounts = _buildThreadRootCounts(ctx.events);
   const mainEvents = _applyEdits(ctx.events).filter((e) => !e.thread_root);
   const messages = mainEvents.map((e) => timelineEventToMessage(e, ctx.events, threadRootCounts));
-  if (opts.scrollToFocus) {
-    // skipAutoScroll prevents setMessages from scheduling _scrollToBottom calls
-    // that would override the scrollToMessage that follows.
-    timeline.setMessages(messages, { skipAutoScroll: true });
-    requestAnimationFrame(() => {
-      timeline.scrollToMessage(focusEventId);
-    });
-  } else {
-    timeline.setMessages(messages, { preserveScroll: true });
-  }
+  // skipAutoScroll prevents setMessages from scheduling _scrollToBottom calls
+  // that would override the scrollToMessage that follows.
+  timeline.setMessages(messages, { skipAutoScroll: true });
+  requestAnimationFrame(() => {
+    timeline.scrollToMessage(focusEventId);
+  });
 
   _downloadMessageImages(ctx.events, timeline);
   _downloadInlineEmoji(timeline);
@@ -911,6 +958,7 @@ export async function jumpToLatest(): Promise<void> {
     return;
   }
 
+  const keysMark = roomKeysMark();
   try {
     // Leaving context view → return to the live timeline.
     const page = await openRoomTimeline(roomId, ROOM_OPEN_LIMIT);
@@ -918,7 +966,6 @@ export async function jumpToLatest(): Promise<void> {
     paginationState.nextBatch = null;
     paginationState.reachedStart = page.reached_start;
     setContextView(false);
-    paginationState.contextFocusEventId = null;
 
     AppState.set("currentTimeline", page.events);
     _putRoomTimeline(roomId, page.events, page.reached_start);
@@ -927,6 +974,7 @@ export async function jumpToLatest(): Promise<void> {
     const messages = mainEvents.map((e) => timelineEventToMessage(e, page.events, threadRootCounts));
     timeline.setMessages(messages);
     timeline.selectLast();
+    if (roomKeysSince(keysMark, roomId)) void decryptShownEvents();
 
     _downloadMessageImages(page.events, timeline);
     _downloadInlineEmoji(timeline);
@@ -934,104 +982,6 @@ export async function jumpToLatest(): Promise<void> {
   } catch (err) {
     showError(`Failed to load latest messages: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-/**
- * `fetched` plus the live tail that arrived while it was being fetched: the
- * held events after the last one already held when the fetch started
- * (`heldBefore`), less any the page has.
- *
- * Live events append to `currentTimeline` and older history prepends, so the
- * position tells them apart, not timestamps. A federated event's clock can run
- * behind the page and still be new, and the page keeps its own order. An event
- * that was held before and is missing from the page (redacted server-side, say)
- * is not brought back.
- */
-function _mergeLiveTail(
-  fetched: TimelineEvent[],
-  held: readonly TimelineEvent[],
-  heldBefore: ReadonlySet<string>,
-): TimelineEvent[] {
-  let start = held.length;
-  while (start > 0 && !heldBefore.has(held[start - 1].event_id)) start--;
-  // Nothing held before is still held: the list was replaced meanwhile, so
-  // there is no tail to tell apart from it.
-  if (start === 0) return fetched;
-  const inPage = new Set(fetched.map((e) => e.event_id));
-  const tail = held.slice(start).filter((e) => !inPage.has(e.event_id));
-  return tail.length === 0 ? fetched : [...fetched, ...tail];
-}
-
-/**
- * Re-load the current room's timeline and re-render in place (preserving
- * scroll). Called when new room keys arrive (post-verification / key-backup
- * restore) so stale "🔒 unable to decrypt" placeholders refresh to plaintext —
- * the backend re-decrypts with the now-available keys on (re-)fetch.
- *
- * In context view the window was fetched via `room.event_with_context()` using
- * only the keys available at jump time; if that was before keys arrived, every
- * event is stuck on the UTD placeholder. So re-fetch the same context window
- * (centered on `contextFocusEventId`) and re-render preserving scroll, rather
- * than reloading the live tail (which would yank the user out of the window).
- *
- * Guarded on the currently-rendered timeline actually containing an
- * undecryptable event: room keys arrive frequently in a busy E2EE room, and an
- * unconditional rebuild on every receipt would repeatedly reset the user's
- * scroll position (and discard in-context pagination) — felt as the scroll
- * "locking up". A reload only changes anything when something is still UTD.
- */
-export async function reloadCurrentRoomTimeline(): Promise<void> {
-  const roomId = AppState.get("currentRoomId");
-  if (!roomId) return;
-
-  // Nothing undecryptable on screen → a rebuild would be pure churn. Skip it.
-  const currentEvents = AppState.get("currentTimeline");
-  if (!currentEvents.some((e) => e.msg_type === "m.room.encrypted")) return;
-
-  if (isInContextView()) {
-    const focusEventId = paginationState.contextFocusEventId;
-    if (!focusEventId) return;
-    let ctx;
-    try {
-      ctx = await getEventContext(roomId, focusEventId, 25);
-    } catch {
-      return; // non-fatal: leave the current render in place
-    }
-    if (roomId !== AppState.get("currentRoomId")) return;
-    _renderContextPage(ctx, focusEventId, { scrollToFocus: false });
-    return;
-  }
-
-  const { timeline } = getComponents();
-  // Whatever is held after these when the fetch returns arrived live meanwhile.
-  const heldBefore = new Set(currentEvents.map((e) => e.event_id));
-  let page;
-  try {
-    page = await openRoomTimeline(roomId, ROOM_OPEN_LIMIT);
-  } catch {
-    return; // non-fatal: leave the current render in place
-  }
-  // A room switch may have happened during the await.
-  if (roomId !== AppState.get("currentRoomId")) return;
-
-  const { reached_start } = page;
-  // Events that landed (live sync echo / own just-sent message) while the fetch
-  // was in flight may be missing from the fetched page, which was read before
-  // them. Rebuilding from the page alone would erase them from view until the
-  // next reload (#143), so carry them over after it.
-  const events = _mergeLiveTail(page.events, AppState.get("currentTimeline"), heldBefore);
-  paginationState.reachedStart = reached_start;
-  AppState.set("currentTimeline", events);
-  _putRoomTimeline(roomId, events, reached_start);
-
-  const threadRootCounts = _buildThreadRootCounts(events);
-  const mainEvents = _applyEdits(events).filter((e) => !e.thread_root);
-  const messages = mainEvents.map((e) => timelineEventToMessage(e, events, threadRootCounts));
-  timeline.setMessages(messages, { preserveScroll: true });
-
-  _downloadMessageImages(events, timeline);
-  _downloadInlineEmoji(timeline);
-  void _downloadReactionEmoji(events);
 }
 
 /**

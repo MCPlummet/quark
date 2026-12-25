@@ -3,9 +3,10 @@
 import { AppState } from "./state.js";
 import type { AppComponents } from "../ui/App.js";
 import type { TimelineEvent, IncomingVerificationRequest, VerificationUpdate, VerificationStatus } from "../ipc/types.js";
-import { refreshRooms, selectRoom, resolveDisplayName, applyIncomingReaction, handleIncomingVerificationRequest, handleVerificationUpdate, handleOwnTrustChanged, catchUpPendingVerificationRequests, ensureSenderAvatarDownloaded, applyIncomingRedaction, isInContextView, reloadCurrentRoomTimeline, refreshPinnedMessagesIfOpen, homeViewHandlePresence, recordLiveEvent, renderLiveEvent } from "./actions.js";
+import { refreshRooms, selectRoom, resolveDisplayName, applyIncomingReaction, handleIncomingVerificationRequest, handleVerificationUpdate, handleOwnTrustChanged, catchUpPendingVerificationRequests, ensureSenderAvatarDownloaded, applyIncomingRedaction, isInContextView, handleRoomKeysReceived, homeViewHandlePresence, recordLiveEvent, renderLiveEvent } from "./actions.js";
 import { showToast } from "../ui/NotificationToast.js";
 import { handleIncomingMessage } from "./notifications.js";
+import { isUndecryptable } from "./room_keys.js";
 import { recordTyping, setupTypingIndicator, clearTypingState } from "./typing.js";
 
 // ── Tauri event types ─────────────────────────────────────────────────────────
@@ -180,6 +181,10 @@ export async function startSync(components: AppComponents): Promise<() => void> 
           roomList.updateRoomBadge(payload.room_id, updatedRoom.unread_count, updatedRoom.notification_count);
         }
       }
+
+      // Nothing to say about a message we can't read yet. The OS notification
+      // path is silent for these too.
+      if (isUndecryptable(payload.event)) return;
 
       // Trigger in-app toast when window is focused (OS notification is handled
       // by the Rust backend when the window is not focused).
@@ -366,8 +371,8 @@ export async function startSync(components: AppComponents): Promise<() => void> 
   );
 
   // ── quark://sync/room_keys ────────────────────────────────────────────────
-  // New room keys arrived (e.g. after verification). If we're showing one of the
-  // affected rooms, reload it so stale "unable to decrypt" events re-decrypt.
+  // New room keys arrived (e.g. after verification): whatever shows a message of
+  // the affected rooms as "unable to decrypt" reads it again.
   const unlistenRoomKeys = await tauriListen<RoomKeysReceivedPayload>(
     "quark://sync/room_keys",
     (payload) => {
@@ -376,13 +381,7 @@ export async function startSync(components: AppComponents): Promise<() => void> 
       // itself" without a relaunch), so refresh the list, debounced.
       _scheduleRoomListRefresh();
 
-      const currentRoom = AppState.get("currentRoomId");
-      if (currentRoom && payload.room_ids.includes(currentRoom)) {
-        void reloadCurrentRoomTimeline();
-        // The pinned dialog, if open, holds its own (possibly UTD) snapshot —
-        // refresh it too so newly-decryptable pins update in place.
-        void refreshPinnedMessagesIfOpen();
-      }
+      handleRoomKeysReceived(payload.room_ids);
     }
   );
 

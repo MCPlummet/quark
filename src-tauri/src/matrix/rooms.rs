@@ -194,10 +194,14 @@ pub struct LastEventInfo {
 
 impl LastEventCache {
     /// Record an event if it's newer than the stored one (sync replays and
-    /// out-of-order delivery never regress the bubble).
+    /// out-of-order delivery never regress the bubble), or if it is what the
+    /// stored one, undecryptable when it came, says now that its key is here.
     pub fn record(&self, room_id: &str, info: LastEventInfo) {
         if let Ok(mut map) = self.0.lock() {
             match map.get(room_id) {
+                Some(existing) if existing.ts == info.ts && existing.is_utd && !info.is_utd => {
+                    map.insert(room_id.to_string(), info);
+                }
                 Some(existing) if existing.ts >= info.ts => {}
                 _ => {
                     map.insert(room_id.to_string(), info);
@@ -277,9 +281,10 @@ pub const HOME_SNIPPET_MAX: usize = 120;
 
 /// Collect the `limit` most recently active 1:1 DMs with latest-message
 /// previews for the Home view. Previews come from `LastEventCache`; rooms the
-/// cache has never seen (cold launch) fall back to one bounded
-/// `room.messages()` probe each — at most `limit` requests, only when the
-/// Home view opens, unlike the old per-room scan `get_rooms` used to do.
+/// cache has never seen (cold launch), or whose last message it holds as
+/// undecryptable, fall back to one bounded `room.messages()` probe each — at
+/// most `limit` requests, only when the Home view opens, unlike the old
+/// per-room scan `get_rooms` used to do.
 pub async fn get_home_data(
     client: &Client,
     recency: &RecencyState,
@@ -330,12 +335,14 @@ pub async fn get_home_data(
             }
 
             // Latest message: live cache first, bounded network probe only
-            // for rooms the cache has never seen. The probe result is NOT
-            // written back here (no &LastEventCache across the spawn) — the
-            // sync stream takes over from the first live message.
+            // for rooms the cache has never seen, or holds an undecryptable
+            // message for. Its key may have arrived since, and nothing else
+            // tells the cache: the bubble said "encrypted" until the next
+            // message or a restart (#203). The probe result is NOT written
+            // back here (no &LastEventCache across the spawn), but below.
             let last = match cached_last {
-                Some(info) => Some(info),
-                None => probe_last_message(&room).await,
+                Some(info) if !info.is_utd => Some(info),
+                undecryptable => probe_last_message(&room).await.or(undecryptable),
             };
 
             let unread_count = RoomUnread::from(room.unread_notification_counts()).unread_count;
@@ -1737,6 +1744,43 @@ mod tests {
         cache.record("!r:x", info("newer", 200));
         assert_eq!(cache.get("!r:x").unwrap().body, "newer");
         assert!(cache.get("!other:x").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_home_bubble_is_decrypted_once_its_key_arrives() {
+        use crate::matrix::test_support::{joined_rooms, own_join, RemoteSession, TestHomeserver};
+        use serde_json::json;
+
+        const ALICE: &str = "@alice:example.org";
+        let dm = "!home-utd:example.org";
+        let hs = TestHomeserver::new().await;
+        let mut body = joined_rooms(&[(dm, vec![own_join()])]);
+        body["account_data"] = json!({ "events": [{ "type": "m.direct", "content": { ALICE: [dm] } }] });
+        hs.sync(body).await;
+
+        // What the sync handler records for a message it has no key for.
+        let (recency, last_events) = (RecencyState::default(), LastEventCache::default());
+        recency.bump(dm, 100);
+        last_events.record(dm, LastEventInfo {
+            sender: ALICE.into(),
+            body: String::new(),
+            msg_type: "m.room.encrypted".into(),
+            is_utd: true,
+            ts: 100,
+        });
+        let mut alice = RemoteSession::new(dm);
+        hs.mount_messages(vec![alice.message("$1", ALICE, 100, "hello")]).await;
+        let home = || get_home_data(&hs.client, &recency, &last_events, 10);
+        assert!(home().await.expect("home")[0].last_is_utd, "no key yet");
+
+        alice.deliver_key_to(&hs.client).await;
+        let bubble = home().await.expect("home").remove(0);
+        assert_eq!((bubble.last_is_utd, bubble.last_body.as_deref()), (false, Some("hello")));
+
+        // And from the cache alone from then on.
+        let probes = hs.requests_to("/messages").await;
+        assert_eq!(home().await.expect("home")[0].last_body.as_deref(), Some("hello"));
+        assert_eq!(hs.requests_to("/messages").await, probes);
     }
 
     #[test]
