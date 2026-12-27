@@ -1794,10 +1794,17 @@ pub async fn read_clipboard_files(
     // A clipboard owner that never answers would otherwise hold the paste open
     // for good; the blocking read is abandoned (not cancelled) past this.
     let read = tauri::async_runtime::spawn_blocking(crate::clipboard_files::read_clipboard_files);
-    match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
-        Ok(joined) => joined.map_err(|e| format!("Failed to read the clipboard: {e}"))?,
-        Err(_) => Err("The clipboard didn't answer".into()),
+    let files = match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+        Ok(joined) => joined.map_err(|e| format!("Failed to read the clipboard: {e}"))??,
+        Err(_) => return Err("The clipboard didn't answer".into()),
+    };
+    // Asked again, because a page can write its list after the first answer and
+    // have the read pick it up.
+    if quark_owns_clipboard(&app).await? {
+        tracing::debug!("Quark took the clipboard during the read; dropping what it returned");
+        return Ok(Default::default());
     }
+    Ok(files)
 }
 
 /// Whether this process owns the clipboard selection. GDK tracks that on both
@@ -1806,11 +1813,22 @@ pub async fn read_clipboard_files(
 async fn quark_owns_clipboard(app: &AppHandle) -> Result<bool, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = tx.send(gtk::gdk::selection_owner_get(&gtk::gdk::SELECTION_CLIPBOARD).is_some());
+        let owner = gtk::gdk::selection_owner_get(&gtk::gdk::SELECTION_CLIPBOARD);
+        let _ = tx.send(owner.is_some_and(|w| is_quarks_window(w.window_type())));
     })
     .map_err(|e| format!("Failed to check the clipboard: {e}"))?;
     // Fail closed: an unanswered check is not permission to read.
     rx.await.map_err(|_| "Failed to check the clipboard".to_owned())
+}
+
+/// Whether a clipboard owner GDK names with a window of this type is Quark. On
+/// X11, GDK names any window it knows, and it wraps other clients' as `Foreign`:
+/// each new clipboard owner it is told about, and each client that asks for
+/// Quark's selection. Under Xwayland that is the compositor, which owns X
+/// `CLIPBOARD` for whatever a Wayland app copies.
+#[cfg(target_os = "linux")]
+fn is_quarks_window(kind: gtk::gdk::WindowType) -> bool {
+    kind != gtk::gdk::WindowType::Foreign
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2822,6 +2840,17 @@ pub async fn send_gif(
 #[cfg(test)]
 mod tests {
     use super::{apply_mute_attempt, clear_store, gif_dimensions, store_exists};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_window_of_quarks_own_counts_as_owning_the_clipboard() {
+        use gtk::gdk::WindowType;
+        // What a copy made in Quark is owned by: GTK's own clipboard window.
+        assert!(super::is_quarks_window(WindowType::Temp));
+        assert!(super::is_quarks_window(WindowType::Toplevel));
+        // Xwayland's compositor, holding X CLIPBOARD for a Wayland app.
+        assert!(!super::is_quarks_window(WindowType::Foreign));
+    }
 
     // ── mute_rooms ────────────────────────────────────────────────────────────
     //
