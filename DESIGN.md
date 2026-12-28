@@ -2518,14 +2518,20 @@ The sanitizer (`src-tauri/src/matrix/html.rs`) narrows `<code class>` to its
   returns nothing elsewhere. A page can write a URI list to the clipboard
   itself (a `copy` handler's `setData`), so "only what the clipboard lists"
   would otherwise let script in the webview name the files it reads back. Two
-  checks close that, each enough on its own. The read is refused while Quark's
-  own process owns the selection (GDK's `selection_owner_get`, which answers on
-  both its X11 and Wayland backends). It is also refused when the selection
-  carries `org.webkitgtk.WebKit.custom-pasteboard-data`, the type WebKit adds to
-  everything a page writes and no file manager offers. The second check still
-  holds if a clipboard manager takes over a page's list after Quark lets go of
-  it. A refused read behaves like a clipboard with no file list: the text
-  pastes as text.
+  checks guard against that, and neither is enough alone. The read is refused
+  while Quark's own process owns the selection (GDK's `selection_owner_get`, on
+  both its X11 and Wayland backends). That is asked before the read and again
+  after it, since a page can write its list in between. On X11 the call can also
+  name another client's window, typed `Foreign`. Under Xwayland that is the
+  compositor, holding the clipboard for a Wayland app, so a `Foreign` owner
+  doesn't refuse the read. The read is also refused when the selection carries
+  `org.webkitgtk.WebKit.custom-pasteboard-data`, the type WebKit adds to
+  everything a page writes and no file manager offers. That covers a clipboard
+  manager re-serving a page's list after Quark lets go of it, if the type
+  survives. It doesn't always: Klipper drops types without a `/`, and so do
+  wlroots compositors when they mirror an X11 copy to Wayland. A page's list
+  re-served that way is read as another app's copy. A refused read behaves like
+  a clipboard with no file list: the text pastes as text.
 - **Dropping.** Files dropped anywhere on the window attach to the open room.
   The composer shows a dashed accent border while a drag is over the window.
   Tauri keeps OS drops for itself (`dragDropEnabled`, left at its default), so

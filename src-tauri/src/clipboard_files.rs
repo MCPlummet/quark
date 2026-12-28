@@ -11,12 +11,12 @@
 //! here — the command takes no arguments, and the only paths it opens are the
 //! ones the OS clipboard lists — so it cannot be steered at an arbitrary file
 //! by anything the webview sends. The one way a page could influence it is by
-//! writing a URI list to the clipboard itself (a `copy` event's `setData`), and
-//! that is refused twice over: a list Quark's own process is serving is ignored
-//! (`commands::read_clipboard_files` asks GDK who owns the selection), and so is
-//! any selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to
-//! everything a page writes — which also covers a clipboard manager re-serving
-//! a page's list after Quark lets go of it.
+//! writing a URI list to the clipboard itself (a `copy` event's `setData`). A
+//! list Quark's own process is serving is ignored (`commands::read_clipboard_files`
+//! asks GDK who owns the selection, before and after the read), and so is any
+//! selection carrying [`WEBKIT_PAGE_DATA`], the type WebKit adds to everything a
+//! page writes. The type also marks a page's list that a clipboard manager
+//! re-serves, unless the manager or the compositor dropped it (see DESIGN.md).
 //!
 //! The list is parsed here rather than through a clipboard crate's file-list
 //! getter: entries are `\r\n`-terminated (RFC 2483, and what Qt and GTK both
